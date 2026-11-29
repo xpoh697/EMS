@@ -2278,6 +2278,11 @@ class TestFixedTariffSupport(unittest.TestCase):
         # Median of Tue=[1.25, 1.30, 1.35]=1.30, Wed=[1.40, 1.45, 1.50]=1.45 -> min=1.30
         exp = st.get_expected_weekday_min_buy([1, 2], stats_days=28, ref_date_str="2026-11-29")
         self.assertEqual(exp, 1.30)
+        stats = st.get_weekday_price_stats(stats_days=28, ref_date_str="2026-11-29")
+        self.assertEqual(stats["weekday_medians"]["Tue"], 1.30)
+        self.assertEqual(stats["weekday_medians"]["Wed"], 1.45)
+        self.assertEqual(stats["weekday_sample_counts"]["Tue"], 3)
+        self.assertEqual(stats["recorded_dates_count"], 6)
 
 
 if __name__ == "__main__":

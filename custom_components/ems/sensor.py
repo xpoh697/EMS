@@ -732,6 +732,14 @@ async def async_setup_entry(
     hass.data[DOMAIN][entry.entry_id]["monthly_export_tracker"] = monthly_sellable_sensor
     entities.append(monthly_sellable_sensor)
 
+    weekday_baseline_sensor = EmsWeekdayPriceBaselineSensor(
+        entry.entry_id,
+        entry.title,
+        entry,
+    )
+    hass.data[DOMAIN][entry.entry_id]["weekday_baseline_sensor"] = weekday_baseline_sensor
+    entities.append(weekday_baseline_sensor)
+
     if bat_soc_entity_id:
         entities.append(
             EmsDpSensor(
@@ -2448,17 +2456,15 @@ class EmsDpSensor(SensorEntity):
             if price_hist_changed:
                 self.hass.async_create_task(storage.async_save())
 
-            expected_post_horizon_buy = None
-            if cheap_day_precharge_enabled:
-                post_horizon_wds = [
-                    (now + timedelta(days=2)).weekday(),
-                    (now + timedelta(days=3)).weekday(),
-                ]
-                expected_post_horizon_buy = storage.get_expected_weekday_min_buy(
-                    post_horizon_wds,
-                    stats_days=price_stats_days,
-                    ref_date_str=today_date_str,
-                )
+            post_horizon_wds = [
+                (now + timedelta(days=2)).weekday(),
+                (now + timedelta(days=3)).weekday(),
+            ]
+            expected_post_horizon_buy = storage.get_expected_weekday_min_buy(
+                post_horizon_wds,
+                stats_days=price_stats_days,
+                ref_date_str=today_date_str,
+            )
 
             import functools
             func = functools.partial(
@@ -2512,6 +2518,24 @@ class EmsDpSensor(SensorEntity):
             self._solar_export_hours = result.get("solar_export_hours", [])
             self._schedule = result.get("schedule", [])
             self._stats = result.get("stats", {})
+            wd_names = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+            entry_bus = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {})
+            entry_bus["precharge_snapshot"] = {
+                "expected_post_horizon_buy": expected_post_horizon_buy,
+                "post_horizon_weekdays": [wd_names[w] for w in post_horizon_wds],
+                "precharge_enabled": cheap_day_precharge_enabled,
+                "precharge_min_saving": precharge_min_saving,
+                "precharge_target_soc": precharge_target_soc,
+                "price_stats_days": price_stats_days,
+                "precharge_max_buy_cost": (
+                    round(float(expected_post_horizon_buy) - float(precharge_min_saving), 4)
+                    if expected_post_horizon_buy is not None
+                    else None
+                ),
+            }
+            baseline_sensor = entry_bus.get("weekday_baseline_sensor")
+            if baseline_sensor is not None:
+                baseline_sensor.async_refresh_from_storage()
 
             if is_emergency:
                 self._state = "bat_emergency"
@@ -7388,3 +7412,120 @@ class EmsMonthlySellableEnergySensor(RestoreSensor, SensorEntity):
             logging.INFO,
             f"EMS Monthly Export rollover to {new_month}: remaining={self._remaining_sellable_kwh} kWh",
         )
+
+
+class EmsWeekdayPriceBaselineSensor(SensorEntity):
+    """Diagnostic sensor exposing weekday price history medians used by cheap-day precharge."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = "PLN/kWh"
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:calendar-clock"
+
+    def __init__(self, entry_id: str, device_name: str, entry: ConfigEntry) -> None:
+        """Initialize the weekday price baseline sensor."""
+        self._entry_id = entry_id
+        self._device_name = device_name
+        self._entry = entry
+        self._attr_name = "Weekday Price Baseline"
+        self._attr_unique_id = f"{entry_id}_weekday_price_baseline"
+        self.entity_id = "sensor.ems_weekday_price_baseline"
+        self._state: float | None = None
+        self._attrs: dict[str, Any] = {}
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return device registry information."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._entry_id)},
+            name=self._device_name,
+            manufacturer="Energy Trader System",
+            model="EMS Controller",
+            sw_version=VERSION,
+        )
+
+    @property
+    def native_value(self) -> float | None:
+        """Return expected post-horizon minimum buy price (PLN/kWh)."""
+        return self._state
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return per-weekday medians, sample counts, and precharge parameters."""
+        return self._attrs
+
+    async def async_added_to_hass(self) -> None:
+        """Populate initial state from storage on startup."""
+        await super().async_added_to_hass()
+        self.async_refresh_from_storage(write_state=False)
+
+    def async_refresh_from_storage(self, write_state: bool = True) -> None:
+        """Refresh state and attributes from storage and DP precharge snapshot."""
+        entry_bus = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {})
+        storage = entry_bus.get("storage")
+        snap = entry_bus.get("precharge_snapshot", {})
+        options = self._entry.options
+        config = self._entry.data
+
+        stats_days = int(
+            snap.get(
+                "price_stats_days",
+                options.get(CONF_PRICE_STATS_DAYS, config.get(CONF_PRICE_STATS_DAYS, DEFAULT_PRICE_STATS_DAYS)),
+            )
+        )
+        enabled = bool(
+            snap.get(
+                "precharge_enabled",
+                options.get(
+                    CONF_CHEAP_DAY_PRECHARGE_ENABLED,
+                    config.get(CONF_CHEAP_DAY_PRECHARGE_ENABLED, DEFAULT_CHEAP_DAY_PRECHARGE_ENABLED),
+                ),
+            )
+        )
+        min_saving = float(
+            snap.get(
+                "precharge_min_saving",
+                options.get(CONF_PRECHARGE_MIN_SAVING, config.get(CONF_PRECHARGE_MIN_SAVING, DEFAULT_PRECHARGE_MIN_SAVING)),
+            )
+        )
+        target_soc = float(
+            snap.get(
+                "precharge_target_soc",
+                options.get(CONF_PRECHARGE_TARGET_SOC, config.get(CONF_PRECHARGE_TARGET_SOC, DEFAULT_PRECHARGE_TARGET_SOC)),
+            )
+        )
+
+        now = dt_util.now()
+        today_str = now.strftime("%Y-%m-%d")
+        wd_names = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+        post_wds = [(now + timedelta(days=2)).weekday(), (now + timedelta(days=3)).weekday()]
+
+        expected_val = snap.get("expected_post_horizon_buy")
+        stats_info: dict[str, Any] = {
+            "weekday_medians": {},
+            "weekday_sample_counts": {},
+            "recorded_dates_count": 0,
+        }
+        if storage is not None:
+            stats_info = storage.get_weekday_price_stats(stats_days=stats_days, ref_date_str=today_str)
+            if expected_val is None:
+                expected_val = storage.get_expected_weekday_min_buy(
+                    post_wds, stats_days=stats_days, ref_date_str=today_str
+                )
+
+        self._state = round(float(expected_val), 4) if expected_val is not None else None
+        self._attrs = {
+            "precharge_enabled": enabled,
+            "precharge_min_saving": min_saving,
+            "precharge_target_soc": target_soc,
+            "precharge_max_buy_cost": (
+                round(float(expected_val) - min_saving, 4) if expected_val is not None else None
+            ),
+            "price_stats_days": stats_days,
+            "post_horizon_weekdays": snap.get("post_horizon_weekdays", [wd_names[w] for w in post_wds]),
+            "weekday_medians": stats_info.get("weekday_medians", {}),
+            "weekday_sample_counts": stats_info.get("weekday_sample_counts", {}),
+            "recorded_dates_count": stats_info.get("recorded_dates_count", 0),
+        }
+        if write_state and self.hass is not None:
+            self.async_write_ha_state()

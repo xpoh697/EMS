@@ -236,6 +236,40 @@ class EmsScheduleStorage:
             return None
         return round(min(medians), 4)
 
+    def get_weekday_price_stats(
+        self,
+        stats_days: int = 28,
+        ref_date_str: str | None = None,
+    ) -> dict[str, Any]:
+        """Return per-weekday median min buy prices and sample counts for diagnostics."""
+        wd_names = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+        try:
+            ref_date = date.fromisoformat(ref_date_str) if ref_date_str else dt_util.now().date()
+        except ValueError:
+            ref_date = dt_util.now().date()
+        cutoff = (ref_date - timedelta(days=max(1, int(stats_days)))).isoformat()
+        ref_iso = ref_date.isoformat()
+
+        by_wd: dict[int, list[float]] = {wd: [] for wd in range(7)}
+        for d_str, entry in self.price_history_by_date.items():
+            if not isinstance(entry, dict) or d_str < cutoff or d_str >= ref_iso:
+                continue
+            wd = entry.get("weekday")
+            val = entry.get("min_buy")
+            if wd in by_wd and isinstance(val, (int, float)):
+                by_wd[wd].append(float(val))
+
+        medians = {
+            wd_names[wd]: (round(statistics.median(by_wd[wd]), 4) if by_wd[wd] else None)
+            for wd in range(7)
+        }
+        counts = {wd_names[wd]: len(by_wd[wd]) for wd in range(7)}
+        return {
+            "weekday_medians": medians,
+            "weekday_sample_counts": counts,
+            "recorded_dates_count": len(self.price_history_by_date),
+        }
+
     def get_overrides(self) -> dict[str, dict[str, str]]:
         """Return all manual overrides."""
         import copy
