@@ -2482,6 +2482,16 @@ class EmsDpSensor(SensorEntity):
                 ref_date_str=today_date_str,
             )
 
+            if storage.update_grid_charge_price(
+                is_grid_charging_now=False,
+                current_buy_price=None,
+                current_soc=effective_soc,
+                min_soc=min_bat_soc,
+                now_dt=now,
+            ):
+                self.hass.async_create_task(storage.async_save())
+            prior_grid_charge_buy_price = storage.last_grid_charge_price
+
             import functools
             func = functools.partial(
                 self._calculate_strategy_sync,
@@ -2523,6 +2533,7 @@ class EmsDpSensor(SensorEntity):
                 precharge_min_saving=precharge_min_saving,
                 precharge_target_soc=precharge_target_soc,
                 expected_post_horizon_buy=expected_post_horizon_buy,
+                prior_grid_charge_buy_price=prior_grid_charge_buy_price,
             )
             result = await self.hass.async_add_executor_job(func)
 
@@ -2562,6 +2573,16 @@ class EmsDpSensor(SensorEntity):
                     self._schedule[0]["power_w"] = 0.0
             else:
                 self._state = result.get("current_action", "idle")
+
+            cur_buy_now = buy_prices_today[now.hour] if now.hour < len(buy_prices_today) else None
+            if storage.update_grid_charge_price(
+                is_grid_charging_now=(self._state == "charge"),
+                current_buy_price=cur_buy_now,
+                current_soc=effective_soc,
+                min_soc=min_bat_soc,
+                now_dt=now,
+            ):
+                self.hass.async_create_task(storage.async_save())
             self._error_msg = result.get("error")
             self._tomorrow_is_forecast = bool(
                 self.hass.data.get(DOMAIN, {}).get(
@@ -2647,6 +2668,7 @@ class EmsDpSensor(SensorEntity):
         precharge_min_saving: float = 0.25,
         precharge_target_soc: float = 95.0,
         expected_post_horizon_buy: float | None = None,
+        prior_grid_charge_buy_price: float | None = None,
     ) -> dict[str, Any]:
         """Build grid of slots and call DP core helper."""
         from . import dp_engine
@@ -2815,6 +2837,7 @@ class EmsDpSensor(SensorEntity):
             disable_discharge=(max_daily_discharge_kwh == 0.0),
             precharge_target_usable=precharge_target_usable,
             precharge_max_buy_cost=precharge_max_buy_cost,
+            prior_grid_charge_buy_price=prior_grid_charge_buy_price,
         )
 
         if boiler_average_today is None:

@@ -47,6 +47,7 @@ class DPConfig:
     remaining_monthly_export: dict = field(default_factory=dict)
     precharge_target_usable: float = 0.0
     precharge_max_buy_cost: float = 0.0
+    prior_grid_charge_buy_price: float | None = None
 
     def get_min_soc(self, hour: int, date: str | None = None) -> float:
         """Get the hourly minimum battery SOC based on the 12:00 reference point.
@@ -1144,7 +1145,7 @@ def run_unified_dp(
             and amounts_by_slot[i] > 0.0
             and not scaled_slots[i].get("override")
         ]
-        if gc_indices:
+        if gc_indices or config.prior_grid_charge_buy_price is not None:
             eta_c = config.eta_charge if config.eta_charge > 0.0 else 1.0
 
             def _low_spread_before_gc(d_idx: int) -> bool:
@@ -1153,6 +1154,8 @@ def run_unified_dp(
                     for g in gc_indices
                     if g != d_idx
                 ]
+                if config.prior_grid_charge_buy_price is not None:
+                    gc_buys.append(float(config.prior_grid_charge_buy_price))
                 if not gc_buys:
                     return False
                 min_gc_buy = min(gc_buys)

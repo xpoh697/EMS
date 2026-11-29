@@ -2285,6 +2285,49 @@ class TestFixedTariffSupport(unittest.TestCase):
         self.assertEqual(stats["recorded_dates_count"], 6)
 
 
+    def test_prior_grid_charge_price_blocks_low_spread_discharge_after_charge_finished(self):
+        """Even after GRID_CHARGE slot passed into history, prior_grid_charge_buy_price blocks low-spread export."""
+        cfg = DPConfig(
+            battery_capacity=29.8,
+            battery_min_soc=11.0,
+            battery_min_soc_evening=17.0,
+            battery_min_soc_morning=11.0,
+            battery_max_charge_power=6.6,
+            battery_max_discharge_power=6.6,
+            min_sell_price=0.04,
+            min_discharge_price=1.80,
+            min_arbitrage_profit=2.00,
+            eta_charge=0.9338,
+            eta_discharge=0.9338,
+            prior_grid_charge_buy_price=0.80,
+        )
+        buys = [1.07, 1.09, 1.07, 1.10, 1.13, 1.06, 2.03, 2.30, 2.42, 2.28, 2.15, 2.10, 2.14, 1.87, 2.08, 2.52, 2.49, 2.51, 2.45, 2.43, 2.61, 2.16, 1.44, 1.29]
+        sells = [0.87, 0.89, 0.87, 0.90, 0.93, 0.86, 1.40, 1.67, 1.79, 1.65, 1.52, 1.47, 1.51, 1.67, 1.88, 1.89, 1.86, 1.88, 1.82, 1.80, 1.98, 1.53, 1.24, 1.09]
+        slots = [
+            {
+                "date": "2026-11-30",
+                "hour": h,
+                "buy_price": buys[h],
+                "sell_price": sells[h],
+                "pv_kwh": 0.0,
+                "consumption_kwh": 0.55,
+                "ev_kwh": 0.0,
+                "planned_boiler_kwh": 0.0,
+            }
+            for h in range(24)
+        ]
+        chg, dis, pvc, sc, pim, summary = run_unified_dp(
+            slots=slots,
+            current_usable=29.8 * (0.98 - 0.11),
+            usable_capacity=29.8 * 0.89,
+            cycle_cost=0.1254,
+            terminal_value_per_kwh=1.10,
+            min_end_usable=3.0,
+            config=cfg,
+        )
+        self.assertEqual(dis, [], "Prior grid-charge @ 0.80 must block sell @ 1.89/1.98 when min_arbitrage_profit=2.00")
+
+
 if __name__ == "__main__":
     unittest.main()
 

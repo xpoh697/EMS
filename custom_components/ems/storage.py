@@ -41,6 +41,8 @@ class EmsScheduleStorage:
         self.precharge_min_saving: float = 0.25
         self.precharge_target_soc: float = 95.0
         self.price_stats_days: int = 28
+        self.last_grid_charge_price: float | None = None
+        self.last_grid_charge_ts: str | None = None
         self.monthly_baselines: dict[str, dict[str, dict[str, Any]]] = {}
         self.price_history_by_date: dict[str, dict[str, Any]] = {}
 
@@ -119,6 +121,8 @@ class EmsScheduleStorage:
             self.precharge_min_saving = float(entry.options.get('precharge_min_saving', entry.data.get('precharge_min_saving', 0.25))) if entry else 0.25
             self.precharge_target_soc = float(entry.options.get('precharge_target_soc', entry.data.get('precharge_target_soc', 95.0))) if entry else 95.0
             self.price_stats_days = int(entry.options.get('price_stats_days', entry.data.get('price_stats_days', 28))) if entry else 28
+            self.last_grid_charge_price = None
+            self.last_grid_charge_ts = None
         else:
             self._overrides = data.get("overrides", {})
             self._boiler_overrides = data.get("boiler_overrides", {})
@@ -178,6 +182,13 @@ class EmsScheduleStorage:
                 self.precharge_min_saving = 0.25
                 self.precharge_target_soc = 95.0
                 self.price_stats_days = 28
+            raw_lgc_p = data.get("last_grid_charge_price")
+            try:
+                self.last_grid_charge_price = float(raw_lgc_p) if raw_lgc_p is not None else None
+            except (ValueError, TypeError):
+                self.last_grid_charge_price = None
+            raw_lgc_ts = data.get("last_grid_charge_ts")
+            self.last_grid_charge_ts = str(raw_lgc_ts) if raw_lgc_ts else None
         _LOGGER.debug(
             "EMS Schedule Storage loaded: %d dates with overrides for entry %s",
             len(self._overrides),
@@ -207,7 +218,46 @@ class EmsScheduleStorage:
             "precharge_min_saving": self.precharge_min_saving,
             "precharge_target_soc": self.precharge_target_soc,
             "price_stats_days": self.price_stats_days,
+            "last_grid_charge_price": self.last_grid_charge_price,
+            "last_grid_charge_ts": self.last_grid_charge_ts,
         })
+
+    def update_grid_charge_price(
+        self,
+        is_grid_charging_now: bool,
+        current_buy_price: float | None,
+        current_soc: float,
+        min_soc: float,
+        now_dt: Any,
+    ) -> bool:
+        """Track the buy price of active grid-charged battery energy across horizons."""
+        changed = False
+        if current_soc <= (min_soc + 2.0):
+            if self.last_grid_charge_price is not None or self.last_grid_charge_ts is not None:
+                self.last_grid_charge_price = None
+                self.last_grid_charge_ts = None
+                changed = True
+        elif self.last_grid_charge_ts:
+            try:
+                from datetime import datetime
+                prev_dt = datetime.fromisoformat(self.last_grid_charge_ts)
+                if (now_dt - prev_dt).total_seconds() > 72 * 3600:
+                    self.last_grid_charge_price = None
+                    self.last_grid_charge_ts = None
+                    changed = True
+            except (ValueError, TypeError):
+                pass
+
+        if is_grid_charging_now and current_buy_price is not None:
+            p = round(float(current_buy_price), 4)
+            new_p = min(self.last_grid_charge_price, p) if self.last_grid_charge_price is not None else p
+            new_ts = now_dt.isoformat()
+            if self.last_grid_charge_price != new_p or self.last_grid_charge_ts != new_ts:
+                self.last_grid_charge_price = new_p
+                self.last_grid_charge_ts = new_ts
+                changed = True
+
+        return changed
 
     def record_daily_min_price(
         self,
