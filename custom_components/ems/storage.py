@@ -43,6 +43,7 @@ class EmsScheduleStorage:
         self.price_stats_days: int = 28
         self.last_grid_charge_price: float | None = None
         self.last_grid_charge_ts: str | None = None
+        self.last_grid_charge_soc: float | None = None
         self.monthly_baselines: dict[str, dict[str, dict[str, Any]]] = {}
         self.price_history_by_date: dict[str, dict[str, Any]] = {}
 
@@ -123,6 +124,7 @@ class EmsScheduleStorage:
             self.price_stats_days = int(entry.options.get('price_stats_days', entry.data.get('price_stats_days', 28))) if entry else 28
             self.last_grid_charge_price = None
             self.last_grid_charge_ts = None
+            self.last_grid_charge_soc = None
         else:
             self._overrides = data.get("overrides", {})
             self._boiler_overrides = data.get("boiler_overrides", {})
@@ -189,6 +191,11 @@ class EmsScheduleStorage:
                 self.last_grid_charge_price = None
             raw_lgc_ts = data.get("last_grid_charge_ts")
             self.last_grid_charge_ts = str(raw_lgc_ts) if raw_lgc_ts else None
+            raw_lgc_soc = data.get("last_grid_charge_soc")
+            try:
+                self.last_grid_charge_soc = float(raw_lgc_soc) if raw_lgc_soc is not None else None
+            except (ValueError, TypeError):
+                self.last_grid_charge_soc = None
         _LOGGER.debug(
             "EMS Schedule Storage loaded: %d dates with overrides for entry %s",
             len(self._overrides),
@@ -220,6 +227,7 @@ class EmsScheduleStorage:
             "price_stats_days": self.price_stats_days,
             "last_grid_charge_price": self.last_grid_charge_price,
             "last_grid_charge_ts": self.last_grid_charge_ts,
+            "last_grid_charge_soc": self.last_grid_charge_soc,
         })
 
     def update_grid_charge_price(
@@ -230,12 +238,20 @@ class EmsScheduleStorage:
         min_soc: float,
         now_dt: Any,
     ) -> bool:
-        """Track the buy price of active grid-charged battery energy across horizons."""
+        """Track weighted-average buy price of active grid-charged energy by SOC delta."""
         changed = False
-        if current_soc <= (min_soc + 2.0):
-            if self.last_grid_charge_price is not None or self.last_grid_charge_ts is not None:
+        cur_soc = float(current_soc)
+        floor_soc = float(min_soc)
+
+        if cur_soc <= (floor_soc + 2.0):
+            if (
+                self.last_grid_charge_price is not None
+                or self.last_grid_charge_ts is not None
+                or self.last_grid_charge_soc is not None
+            ):
                 self.last_grid_charge_price = None
                 self.last_grid_charge_ts = None
+                self.last_grid_charge_soc = None
                 changed = True
         elif self.last_grid_charge_ts:
             try:
@@ -244,18 +260,39 @@ class EmsScheduleStorage:
                 if (now_dt - prev_dt).total_seconds() > 72 * 3600:
                     self.last_grid_charge_price = None
                     self.last_grid_charge_ts = None
+                    self.last_grid_charge_soc = None
                     changed = True
             except (ValueError, TypeError):
                 pass
 
+        # Track discharge drawdown so subsequent re-charges weight only remaining energy
+        if (
+            self.last_grid_charge_price is not None
+            and self.last_grid_charge_soc is not None
+            and cur_soc < self.last_grid_charge_soc
+        ):
+            self.last_grid_charge_soc = round(cur_soc, 2)
+            changed = True
+
         if is_grid_charging_now and current_buy_price is not None:
             p = round(float(current_buy_price), 4)
-            new_p = min(self.last_grid_charge_price, p) if self.last_grid_charge_price is not None else p
             new_ts = now_dt.isoformat()
-            if self.last_grid_charge_price != new_p or self.last_grid_charge_ts != new_ts:
-                self.last_grid_charge_price = new_p
+            if self.last_grid_charge_price is None:
+                self.last_grid_charge_price = p
+                self.last_grid_charge_soc = round(cur_soc, 2)
                 self.last_grid_charge_ts = new_ts
                 changed = True
+            else:
+                prev_soc = self.last_grid_charge_soc if self.last_grid_charge_soc is not None else cur_soc
+                delta_soc = max(0.0, cur_soc - prev_soc)
+                if delta_soc > 0.05:
+                    prev_weight = max(0.0, prev_soc - floor_soc)
+                    total_w = prev_weight + delta_soc
+                    new_p = round((prev_weight * self.last_grid_charge_price + delta_soc * p) / total_w, 4) if total_w > 0 else p
+                    self.last_grid_charge_price = new_p
+                    self.last_grid_charge_soc = round(cur_soc, 2)
+                    self.last_grid_charge_ts = new_ts
+                    changed = True
 
         return changed
 

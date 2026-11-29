@@ -2328,6 +2328,34 @@ class TestFixedTariffSupport(unittest.TestCase):
         self.assertEqual(dis, [], "Prior grid-charge @ 0.80 must block sell @ 1.89/1.98 when min_arbitrage_profit=2.00")
 
 
+    def test_weighted_grid_charge_price_updates_by_soc_delta(self):
+        """Weighted-average grid-charge price must account for SOC delta in both directions."""
+        import sys
+        import types
+        from datetime import datetime, timezone
+        from unittest.mock import MagicMock, patch
+        ha_helpers = types.ModuleType("homeassistant.helpers")
+        ha_storage = types.ModuleType("homeassistant.helpers.storage")
+        ha_storage.Store = MagicMock()
+        with patch.dict(sys.modules, {"homeassistant.helpers": ha_helpers, "homeassistant.helpers.storage": ha_storage}):
+            from custom_components.ems.storage import EmsScheduleStorage
+
+        st = EmsScheduleStorage(MagicMock(), "test_entry")
+        t0 = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+        t1 = datetime(2026, 11, 29, 14, 0, tzinfo=timezone.utc)
+        t2 = datetime(2026, 11, 29, 15, 0, tzinfo=timezone.utc)
+
+        # 80% charged above min_soc=11% (to 91%) @ 2.00 PLN
+        st.update_grid_charge_price(True, 2.00, 91.0, 11.0, t0)
+        self.assertEqual(st.last_grid_charge_price, 2.00)
+        # +1% charged (to 92%) @ 0.50 PLN -> (80*2.00 + 1*0.50)/81 = 1.9815
+        st.update_grid_charge_price(True, 0.50, 92.0, 11.0, t1)
+        self.assertAlmostEqual(st.last_grid_charge_price, 1.9815, places=4)
+        # Discharge down to min_soc+1% resets tracked price
+        st.update_grid_charge_price(False, None, 12.0, 11.0, t2)
+        self.assertIsNone(st.last_grid_charge_price)
+
+
 if __name__ == "__main__":
     unittest.main()
 
