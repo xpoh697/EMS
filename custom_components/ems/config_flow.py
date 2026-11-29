@@ -54,11 +54,19 @@ from .const import (
     CONF_PV_TOTAL_PRODUCTION_SENSOR,
     CONF_MONTHLY_EXPORT_SENSOR,
     CONF_MONTHLY_EXPORT_SAFETY_MARGIN_KWH,
+    CONF_CHEAP_DAY_PRECHARGE_ENABLED,
+    CONF_PRECHARGE_MIN_SAVING,
+    CONF_PRECHARGE_TARGET_SOC,
+    CONF_PRICE_STATS_DAYS,
     DEFAULT_BAT_MAX_CHARGE_POWER,
     DEFAULT_BAT_MAX_DISCHARGE_POWER,
     DEFAULT_MAX_DAILY_DISCHARGE_KWH,
     DEFAULT_LIMIT_EXPORT_TO_MONTHLY_PV,
     DEFAULT_MONTHLY_EXPORT_SAFETY_MARGIN_KWH,
+    DEFAULT_CHEAP_DAY_PRECHARGE_ENABLED,
+    DEFAULT_PRECHARGE_MIN_SAVING,
+    DEFAULT_PRECHARGE_TARGET_SOC,
+    DEFAULT_PRICE_STATS_DAYS,
     CONF_BAT_CUR_POWER_ENTITY,
     CONF_BAT_SOC_ENTITY,
     CONF_BAT_VOLTAGE,
@@ -490,6 +498,10 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
         max_daily_discharge = float(self._user_input.get(CONF_MAX_DAILY_DISCHARGE_KWH, DEFAULT_MAX_DAILY_DISCHARGE_KWH))
         limit_export_to_monthly_pv = bool(self._user_input.get(CONF_LIMIT_EXPORT_TO_MONTHLY_PV, DEFAULT_LIMIT_EXPORT_TO_MONTHLY_PV))
         monthly_export_safety_margin = float(self._user_input.get(CONF_MONTHLY_EXPORT_SAFETY_MARGIN_KWH, DEFAULT_MONTHLY_EXPORT_SAFETY_MARGIN_KWH))
+        cheap_day_precharge_enabled = bool(self._user_input.get(CONF_CHEAP_DAY_PRECHARGE_ENABLED, DEFAULT_CHEAP_DAY_PRECHARGE_ENABLED))
+        precharge_min_saving = float(self._user_input.get(CONF_PRECHARGE_MIN_SAVING, DEFAULT_PRECHARGE_MIN_SAVING))
+        precharge_target_soc = float(self._user_input.get(CONF_PRECHARGE_TARGET_SOC, DEFAULT_PRECHARGE_TARGET_SOC))
+        price_stats_days = int(self._user_input.get(CONF_PRICE_STATS_DAYS, DEFAULT_PRICE_STATS_DAYS))
         bat_soc_emergency = self._user_input.get(CONF_BAT_SOC_EMERGENCY, DEFAULT_BAT_SOC_EMERGENCY)
 
         schema_dict = {}
@@ -578,6 +590,35 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
                 max=100.0,
                 step=0.5,
                 unit_of_measurement="kWh",
+                mode=selector.NumberSelectorMode.BOX
+            )
+        )
+
+        # Cheap-day precharge buffer for upcoming weekdays (self-consumption)
+        schema_dict[vol.Required(CONF_CHEAP_DAY_PRECHARGE_ENABLED, default=cheap_day_precharge_enabled)] = selector.BooleanSelector()
+        schema_dict[vol.Required(CONF_PRECHARGE_MIN_SAVING, default=precharge_min_saving)] = selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=0.05,
+                max=2.0,
+                step=0.05,
+                mode=selector.NumberSelectorMode.BOX
+            )
+        )
+        schema_dict[vol.Required(CONF_PRECHARGE_TARGET_SOC, default=precharge_target_soc)] = selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=50.0,
+                max=100.0,
+                step=5.0,
+                unit_of_measurement="%",
+                mode=selector.NumberSelectorMode.BOX
+            )
+        )
+        schema_dict[vol.Required(CONF_PRICE_STATS_DAYS, default=price_stats_days)] = selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=7,
+                max=90,
+                step=1,
+                unit_of_measurement="days",
                 mode=selector.NumberSelectorMode.BOX
             )
         )

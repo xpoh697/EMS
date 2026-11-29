@@ -89,7 +89,11 @@
           "limit_export_to_monthly_pv": "Ограничить продажу в сеть месячной выработкой СЭС",
           "pv_total_production_sensor": "Накопительный сенсор выработки СЭС (total_increasing, кВт·ч)",
           "monthly_export_sensor": "Накопительный сенсор экспорта в сеть (опционально, по умолчанию Total Grid Export)",
-          "monthly_export_safety_margin_kwh": "Страховочный зазор месячного экспорта (кВт·ч)"
+          "monthly_export_safety_margin_kwh": "Страховочный зазор месячного экспорта (кВт·ч)",
+          "cheap_day_precharge_enabled": "Закуп впрок в дешёвые дни (буфер для самопотребления)",
+          "precharge_min_saving": "Мин. экономия для закупа впрок (PLN/кВт·ч)",
+          "precharge_target_soc": "Целевой SOC при закупе впрок (%)",
+          "price_stats_days": "Окно статистики цен по дням недели (дней)"
         }
       },
       "boiler": {

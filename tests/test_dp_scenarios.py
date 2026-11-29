@@ -2188,6 +2188,98 @@ class TestFixedTariffSupport(unittest.TestCase):
         self.assertIn(11, sc_hours, "Hour 11 (pv=0.36, cons=0.40, buy=2.67) must use SELF_CONSUME, not IDLE")
 
 
+    def test_cheap_day_precharge_charges_for_upcoming_weekdays_and_allows_monday_self_consume(self):
+        """Sunday cheap buy (0.80) precharges toward target SOC for Tue/Wed without blocking Monday self-consume."""
+        cfg = DPConfig(
+            battery_capacity=29.8,
+            battery_min_soc=11.0,
+            battery_min_soc_evening=17.0,
+            battery_min_soc_morning=11.0,
+            battery_max_charge_power=6.6,
+            battery_max_discharge_power=6.6,
+            min_sell_price=0.04,
+            min_discharge_price=1.80,
+            min_arbitrage_profit=1.30,
+            eta_charge=0.9338,
+            eta_discharge=0.9338,
+            precharge_target_usable=29.8 * (0.95 - 0.11),
+            precharge_max_buy_cost=1.20,  # e.g. Tue/Wed expected min buy 1.45 - 0.25 saving
+        )
+        # Sunday 14:00..23:00 (14:00 is cheapest @ 0.80) + Monday 00:00..23:00
+        slots = []
+        for h in range(14, 24):
+            buy = 0.80 if h == 14 else 1.05
+            slots.append({
+                "date": "2026-11-29",
+                "hour": h,
+                "buy_price": buy,
+                "sell_price": buy - 0.20,
+                "pv_kwh": 0.0,
+                "consumption_kwh": 0.50,
+                "ev_kwh": 0.0,
+                "planned_boiler_kwh": 0.0,
+            })
+        for h in range(0, 24):
+            buy = 1.07 if h < 6 or h >= 22 else 2.50
+            sell = 0.87 if h < 6 or h >= 22 else 1.90
+            slots.append({
+                "date": "2026-11-30",
+                "hour": h,
+                "buy_price": buy,
+                "sell_price": sell,
+                "pv_kwh": 0.0,
+                "consumption_kwh": 0.50,
+                "ev_kwh": 0.0,
+                "planned_boiler_kwh": 0.0,
+            })
+
+        chg, dis, pvc, sc, pim, summary = run_unified_dp(
+            slots=slots,
+            current_usable=29.8 * (0.30 - 0.11),
+            usable_capacity=29.8 * 0.89,
+            cycle_cost=0.1254,
+            terminal_value_per_kwh=1.45 * 0.9338,
+            min_end_usable=3.0,
+            config=cfg,
+        )
+        # Must precharge significantly at Sunday 14:00 (0.80 PLN), way beyond Monday-only deficit
+        chg_14 = next((c for c in chg if c["date"] == "2026-11-29" and c["hour"] == 14), None)
+        self.assertIsNotNone(chg_14)
+        self.assertGreater(chg_14["planned_energy_kwh"], 6.0)
+        # Must NOT block Monday daytime self-consumption (06:00..21:00 @ 2.50 PLN)
+        mon_sc_hours = {s["hour"] for s in sc if s["date"] == "2026-11-30"}
+        self.assertIn(12, mon_sc_hours)
+        self.assertIn(18, mon_sc_hours)
+        # Must NOT dump to grid below min_arbitrage_profit=1.30
+        self.assertEqual(dis, [])
+
+    def test_storage_weekday_price_history_median(self):
+        """EmsScheduleStorage records confirmed daily min buy and computes conservative weekday median."""
+        import sys
+        import types
+        from unittest.mock import MagicMock, patch
+        ha_helpers = types.ModuleType("homeassistant.helpers")
+        ha_storage = types.ModuleType("homeassistant.helpers.storage")
+        ha_storage.Store = MagicMock()
+        with patch.dict(sys.modules, {"homeassistant.helpers": ha_helpers, "homeassistant.helpers.storage": ha_storage}):
+            from custom_components.ems.storage import EmsScheduleStorage
+
+        st = EmsScheduleStorage(MagicMock(), "test_entry")
+        # Record 3 Tuesdays (weekday=1) and 3 Wednesdays (weekday=2)
+        self.assertTrue(st.record_daily_min_price("2026-11-10", [1.25] * 24))
+        self.assertTrue(st.record_daily_min_price("2026-11-17", [1.35] * 24))
+        self.assertTrue(st.record_daily_min_price("2026-11-24", [1.30] * 24))
+        self.assertTrue(st.record_daily_min_price("2026-11-11", [1.40] * 24))
+        self.assertTrue(st.record_daily_min_price("2026-11-18", [1.45] * 24))
+        self.assertTrue(st.record_daily_min_price("2026-11-25", [1.50] * 24))
+        # Idempotent re-record returns False
+        self.assertFalse(st.record_daily_min_price("2026-11-24", [1.30] * 24))
+
+        # Median of Tue=[1.25, 1.30, 1.35]=1.30, Wed=[1.40, 1.45, 1.50]=1.45 -> min=1.30
+        exp = st.get_expected_weekday_min_buy([1, 2], stats_days=28, ref_date_str="2026-11-29")
+        self.assertEqual(exp, 1.30)
+
+
 if __name__ == "__main__":
     unittest.main()
 

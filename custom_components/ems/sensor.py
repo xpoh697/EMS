@@ -73,6 +73,10 @@ from .const import (
     CONF_BAT_MAX_DISCHARGE_POWER,
     CONF_MAX_DAILY_DISCHARGE_KWH,
     CONF_LIMIT_EXPORT_TO_MONTHLY_PV,
+    CONF_CHEAP_DAY_PRECHARGE_ENABLED,
+    CONF_PRECHARGE_MIN_SAVING,
+    CONF_PRECHARGE_TARGET_SOC,
+    CONF_PRICE_STATS_DAYS,
     CONF_PV_TOTAL_PRODUCTION_SENSOR,
     CONF_MONTHLY_EXPORT_SENSOR,
     CONF_MONTHLY_EXPORT_SAFETY_MARGIN_KWH,
@@ -80,6 +84,10 @@ from .const import (
     DEFAULT_BAT_MAX_DISCHARGE_POWER,
     DEFAULT_MAX_DAILY_DISCHARGE_KWH,
     DEFAULT_LIMIT_EXPORT_TO_MONTHLY_PV,
+    DEFAULT_CHEAP_DAY_PRECHARGE_ENABLED,
+    DEFAULT_PRECHARGE_MIN_SAVING,
+    DEFAULT_PRECHARGE_TARGET_SOC,
+    DEFAULT_PRICE_STATS_DAYS,
     DEFAULT_MONTHLY_EXPORT_SAFETY_MARGIN_KWH,
     CONF_BAT_CUR_POWER_ENTITY,
     CONF_BAT_SOC_ENTITY,
@@ -2411,6 +2419,47 @@ class EmsDpSensor(SensorEntity):
                     "limit_reached": limit_export_to_monthly_pv,
                 }
 
+            cheap_day_precharge_enabled = bool(options.get(
+                CONF_CHEAP_DAY_PRECHARGE_ENABLED,
+                config.get(CONF_CHEAP_DAY_PRECHARGE_ENABLED, DEFAULT_CHEAP_DAY_PRECHARGE_ENABLED),
+            ))
+            precharge_min_saving = float(options.get(
+                CONF_PRECHARGE_MIN_SAVING,
+                config.get(CONF_PRECHARGE_MIN_SAVING, DEFAULT_PRECHARGE_MIN_SAVING),
+            ))
+            precharge_target_soc = float(options.get(
+                CONF_PRECHARGE_TARGET_SOC,
+                config.get(CONF_PRECHARGE_TARGET_SOC, DEFAULT_PRECHARGE_TARGET_SOC),
+            ))
+            price_stats_days = int(options.get(
+                CONF_PRICE_STATS_DAYS,
+                config.get(CONF_PRICE_STATS_DAYS, DEFAULT_PRICE_STATS_DAYS),
+            ))
+
+            today_date_str = now.strftime("%Y-%m-%d")
+            tomorrow_date_str = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+            price_hist_changed = storage.record_daily_min_price(
+                today_date_str, buy_prices_today, max_keep_days=price_stats_days
+            )
+            if has_tomorrow_prices and not tomorrow_is_forecast:
+                price_hist_changed |= storage.record_daily_min_price(
+                    tomorrow_date_str, buy_prices_tomorrow, max_keep_days=price_stats_days
+                )
+            if price_hist_changed:
+                self.hass.async_create_task(storage.async_save())
+
+            expected_post_horizon_buy = None
+            if cheap_day_precharge_enabled:
+                post_horizon_wds = [
+                    (now + timedelta(days=2)).weekday(),
+                    (now + timedelta(days=3)).weekday(),
+                ]
+                expected_post_horizon_buy = storage.get_expected_weekday_min_buy(
+                    post_horizon_wds,
+                    stats_days=price_stats_days,
+                    ref_date_str=today_date_str,
+                )
+
             import functools
             func = functools.partial(
                 self._calculate_strategy_sync,
@@ -2448,6 +2497,10 @@ class EmsDpSensor(SensorEntity):
                 tomorrow_is_forecast=tomorrow_is_forecast,
                 limit_export_to_monthly_pv=limit_export_to_monthly_pv,
                 monthly_export_remaining_kwh=monthly_export_remaining_kwh,
+                cheap_day_precharge_enabled=cheap_day_precharge_enabled,
+                precharge_min_saving=precharge_min_saving,
+                precharge_target_soc=precharge_target_soc,
+                expected_post_horizon_buy=expected_post_horizon_buy,
             )
             result = await self.hass.async_add_executor_job(func)
 
@@ -2550,6 +2603,10 @@ class EmsDpSensor(SensorEntity):
         tomorrow_is_forecast: bool | None = None,
         limit_export_to_monthly_pv: bool = False,
         monthly_export_remaining_kwh: float = 0.0,
+        cheap_day_precharge_enabled: bool = False,
+        precharge_min_saving: float = 0.25,
+        precharge_target_soc: float = 95.0,
+        expected_post_horizon_buy: float | None = None,
     ) -> dict[str, Any]:
         """Build grid of slots and call DP core helper."""
         from . import dp_engine
@@ -2654,6 +2711,28 @@ class EmsDpSensor(SensorEntity):
         else:
             terminal_value = max(min_sell_price, global_min_buy + cycle_cost)
 
+        precharge_target_usable = 0.0
+        precharge_max_buy_cost = 0.0
+        if (
+            cheap_day_precharge_enabled
+            and (global_max_buy - global_min_buy) >= 0.05
+            and expected_post_horizon_buy is not None
+        ):
+            candidate_max_cost = float(expected_post_horizon_buy) - float(precharge_min_saving)
+            if (global_min_buy / live_eta_charge + cycle_cost) <= candidate_max_cost:
+                tmr_pv_surplus = sum(
+                    max(
+                        0.0,
+                        (pv_tomorrow[h] if h < len(pv_tomorrow) else 0.0)
+                        - (consumption_tomorrow[h] if h < len(consumption_tomorrow) else 0.0),
+                    )
+                    for h in range(24)
+                )
+                raw_target_usable = max(0.0, (precharge_target_soc - base_min_soc) / 100.0 * capacity)
+                precharge_target_usable = min(usable_capacity, max(0.0, raw_target_usable - tmr_pv_surplus))
+                precharge_max_buy_cost = candidate_max_cost
+                terminal_value = max(terminal_value, float(expected_post_horizon_buy) * live_eta_discharge)
+
         if tomorrow_is_forecast is None:
             tomorrow_source = self.hass.data.get(DOMAIN, {}).get("tomorrow_prices_source")
             tomorrow_is_forecast = bool(
@@ -2694,6 +2773,8 @@ class EmsDpSensor(SensorEntity):
             limit_export_to_monthly_pv=limit_export_to_monthly_pv,
             remaining_monthly_export=remaining_monthly_export,
             disable_discharge=(max_daily_discharge_kwh == 0.0),
+            precharge_target_usable=precharge_target_usable,
+            precharge_max_buy_cost=precharge_max_buy_cost,
         )
 
         if boiler_average_today is None:

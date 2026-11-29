@@ -92,7 +92,11 @@
           "limit_export_to_monthly_pv": "Limit monthly grid export to PV production",
           "pv_total_production_sensor": "Cumulative PV production sensor (total_increasing, kWh)",
           "monthly_export_sensor": "Cumulative grid export sensor override (optional, defaults to Total Grid Export)",
-          "monthly_export_safety_margin_kwh": "Monthly export safety margin (kWh)"
+          "monthly_export_safety_margin_kwh": "Monthly export safety margin (kWh)",
+          "cheap_day_precharge_enabled": "Enable cheap-day precharge for upcoming days (self-consumption buffer)",
+          "precharge_min_saving": "Min price saving for precharge (PLN/kWh)",
+          "precharge_target_soc": "Target SOC for cheap-day precharge (%)",
+          "price_stats_days": "Price history window for weekday baseline (days)"
         }
       },
       "boiler": {

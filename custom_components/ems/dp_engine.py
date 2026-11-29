@@ -45,6 +45,8 @@ class DPConfig:
     remaining_daily_discharge: dict = field(default_factory=dict)
     limit_export_to_monthly_pv: bool = False
     remaining_monthly_export: dict = field(default_factory=dict)
+    precharge_target_usable: float = 0.0
+    precharge_max_buy_cost: float = 0.0
 
     def get_min_soc(self, hour: int, date: str | None = None) -> float:
         """Get the hourly minimum battery SOC based on the 12:00 reference point.
@@ -187,6 +189,16 @@ def _compute_arbitrage_gc_cap(
     eff_stored_cost = (buy_price / eta_rt) + cycle_cost
     effective_buy_cost = buy_price / config.eta_charge if config.eta_charge > 0.0 else buy_price
 
+    precharge_cap = 0.0
+    if (
+        config.precharge_target_usable > 0.0
+        and config.precharge_max_buy_cost > 0.0
+        and (effective_buy_cost + cycle_cost) <= config.precharge_max_buy_cost
+    ):
+        _future_after = scaled_slots[slot_idx:]
+        if not any(s.get("buy_price", 0.0) < (buy_price - 0.01) for s in _future_after):
+            precharge_cap = max(0.0, config.precharge_target_usable - usable_energy)
+
     if is_pre_solar_night:
         pre_solar_slots = []
         for _ps in scaled_slots[slot_idx - 1:]:
@@ -257,9 +269,9 @@ def _compute_arbitrage_gc_cap(
                 needed_day_deficit = max(
                     0.0, sum_day_home_def + reserve_needed - sum_pv_ahead - usable_energy
                 )
-                allowed_capacity = max(pre_solar_needed, needed_day_deficit)
+                allowed_capacity = max(pre_solar_needed, needed_day_deficit, precharge_cap)
             else:
-                allowed_capacity = max(0.0, pre_solar_needed)
+                allowed_capacity = max(0.0, pre_solar_needed, precharge_cap)
             return min(max_gc, allowed_capacity)
         return max_gc
 
@@ -319,6 +331,8 @@ def _compute_arbitrage_gc_cap(
             spare_capacity_after_solar = max(0.0, avail_cap - sum_pv_between)
             home_saving_cap = max(0.0, min(spare_capacity_after_solar, uncovered_home_deficit))
             net_needed = max(net_needed, home_saving_cap)
+        if precharge_cap > 0.0:
+            net_needed = max(net_needed, precharge_cap)
         return min(max_gc, net_needed)
 
     # Daytime solar window check: hours 7-17 with solar generation ahead

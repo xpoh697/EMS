@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import statistics
+from datetime import date, timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -36,6 +38,7 @@ class EmsScheduleStorage:
         self.min_arbitrage_profit: float = 0.0
         self.max_daily_discharge_kwh: float = 0.0
         self.monthly_baselines: dict[str, dict[str, dict[str, Any]]] = {}
+        self.price_history_by_date: dict[str, dict[str, Any]] = {}
 
     @property
     def min_bat_soc(self) -> float:
@@ -107,6 +110,7 @@ class EmsScheduleStorage:
             self.min_arbitrage_profit = 0.0
             self.max_daily_discharge_kwh = float(entry.options.get('max_daily_discharge_kwh', entry.data.get('max_daily_discharge_kwh', 0.0))) if entry else 0.0
             self.monthly_baselines = {}
+            self.price_history_by_date = {}
         else:
             self._overrides = data.get("overrides", {})
             self._boiler_overrides = data.get("boiler_overrides", {})
@@ -135,6 +139,8 @@ class EmsScheduleStorage:
                 self.max_daily_discharge_kwh = float(entry.options.get('max_daily_discharge_kwh', entry.data.get('max_daily_discharge_kwh', 0.0))) if entry else 0.0
             raw_mb = data.get("monthly_baselines", {})
             self.monthly_baselines = raw_mb if isinstance(raw_mb, dict) else {}
+            raw_ph = data.get("price_history_by_date", {})
+            self.price_history_by_date = raw_ph if isinstance(raw_ph, dict) else {}
         _LOGGER.debug(
             "EMS Schedule Storage loaded: %d dates with overrides for entry %s",
             len(self._overrides),
@@ -159,7 +165,76 @@ class EmsScheduleStorage:
             "min_arbitrage_profit": self.min_arbitrage_profit,
             "max_daily_discharge_kwh": self.max_daily_discharge_kwh,
             "monthly_baselines": self.monthly_baselines,
+            "price_history_by_date": self.price_history_by_date,
         })
+
+    def record_daily_min_price(
+        self,
+        date_str: str,
+        hourly_buy_prices: list[float],
+        max_keep_days: int = 90,
+    ) -> bool:
+        """Record confirmed daily minimum buy price with weekday (0=Mon..6=Sun).
+
+        Returns True if stored history changed and should be persisted.
+        """
+        if not date_str or not hourly_buy_prices:
+            return False
+        try:
+            ref_date = date.fromisoformat(date_str)
+        except ValueError:
+            return False
+        valid = [float(p) for p in hourly_buy_prices if p is not None]
+        if len(valid) < 12:
+            return False
+        min_buy = round(min(valid), 4)
+        weekday = ref_date.weekday()
+        existing = self.price_history_by_date.get(date_str)
+        if (
+            isinstance(existing, dict)
+            and existing.get("weekday") == weekday
+            and existing.get("min_buy") == min_buy
+        ):
+            return False
+        self.price_history_by_date[date_str] = {
+            "weekday": weekday,
+            "min_buy": min_buy,
+        }
+        cutoff = (ref_date - timedelta(days=max(90, int(max_keep_days)))).isoformat()
+        stale = [d for d in self.price_history_by_date if d < cutoff]
+        for d in stale:
+            self.price_history_by_date.pop(d, None)
+        return True
+
+    def get_expected_weekday_min_buy(
+        self,
+        target_weekdays: list[int],
+        stats_days: int = 28,
+        ref_date_str: str | None = None,
+    ) -> float | None:
+        """Return conservative (min of per-weekday medians) expected min buy price."""
+        if not self.price_history_by_date or not target_weekdays:
+            return None
+        try:
+            ref_date = date.fromisoformat(ref_date_str) if ref_date_str else dt_util.now().date()
+        except ValueError:
+            ref_date = dt_util.now().date()
+        cutoff = (ref_date - timedelta(days=max(1, int(stats_days)))).isoformat()
+        ref_iso = ref_date.isoformat()
+
+        by_wd: dict[int, list[float]] = {wd: [] for wd in target_weekdays}
+        for d_str, entry in self.price_history_by_date.items():
+            if not isinstance(entry, dict) or d_str < cutoff or d_str >= ref_iso:
+                continue
+            wd = entry.get("weekday")
+            val = entry.get("min_buy")
+            if wd in by_wd and isinstance(val, (int, float)):
+                by_wd[wd].append(float(val))
+
+        medians = [statistics.median(vals) for vals in by_wd.values() if vals]
+        if not medians:
+            return None
+        return round(min(medians), 4)
 
     def get_overrides(self) -> dict[str, dict[str, str]]:
         """Return all manual overrides."""
