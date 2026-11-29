@@ -32,6 +32,9 @@ async def async_setup_entry(
         EmsBoilerAutoTempLimitNumber(entry.entry_id, entry.title, storage),
         EmsMinArbitrageProfitNumber(entry.entry_id, entry.title, storage),
         EmsMaxDailyDischargeNumber(entry.entry_id, entry.title, storage),
+        EmsPrechargeMinSavingNumber(entry.entry_id, entry.title, storage),
+        EmsPrechargeTargetSocNumber(entry.entry_id, entry.title, storage),
+        EmsPriceStatsDaysNumber(entry.entry_id, entry.title, storage),
     ])
 
 
@@ -492,3 +495,99 @@ class EmsMaxDailyDischargeNumber(NumberEntity):
         self.async_write_ha_state()
         # Fire event to trigger immediate DP recalculation
         self.hass.bus.async_fire("ems_schedule_updated")
+
+
+class _EmsStorageNumber(NumberEntity):
+    """Base number entity backed by a field on EmsScheduleStorage."""
+
+    _attr_has_entity_name = True
+    _attr_mode = NumberMode.BOX
+    _storage_field: str = ""
+    _default_value: float = 0.0
+    _is_int: bool = False
+
+    def __init__(self, entry_id: str, device_name: str, storage: Any) -> None:
+        """Initialize the number entity."""
+        self._entry_id = entry_id
+        self._device_name = device_name
+        self._storage = storage
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return device registry information."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._entry_id)},
+            name=self._device_name,
+            manufacturer="Energy Trader System",
+            model="EMS Controller",
+            sw_version=VERSION,
+        )
+
+    @property
+    def native_value(self) -> float:
+        """Return current value from storage."""
+        val = getattr(self._storage, self._storage_field, self._default_value)
+        return float(int(val) if self._is_int else val)
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Persist new value to storage and trigger DP recalculation."""
+        clamped = max(self.native_min_value, min(float(value), self.native_max_value))
+        setattr(self._storage, self._storage_field, int(round(clamped)) if self._is_int else float(clamped))
+        await self._storage.async_save()
+        self.async_write_ha_state()
+        self.hass.bus.async_fire("ems_schedule_updated")
+
+
+class EmsPrechargeMinSavingNumber(_EmsStorageNumber):
+    """Minimum expected weekday price saving required for cheap-day precharge."""
+
+    _attr_native_min_value = 0.05
+    _attr_native_max_value = 2.0
+    _attr_native_step = 0.05
+    _attr_icon = "mdi:currency-usd"
+    _attr_native_unit_of_measurement = "PLN/kWh"
+    _storage_field = "precharge_min_saving"
+    _default_value = 0.25
+
+    def __init__(self, entry_id: str, device_name: str, storage: Any) -> None:
+        super().__init__(entry_id, device_name, storage)
+        self._attr_name = "Precharge Min Saving"
+        self._attr_unique_id = f"{entry_id}_precharge_min_saving"
+        self.entity_id = "number.ems_precharge_min_saving"
+
+
+class EmsPrechargeTargetSocNumber(_EmsStorageNumber):
+    """Target SOC (%) for cheap-day precharge."""
+
+    _attr_native_min_value = 50.0
+    _attr_native_max_value = 100.0
+    _attr_native_step = 5.0
+    _attr_icon = "mdi:battery-charging-90"
+    _attr_native_unit_of_measurement = "%"
+    _storage_field = "precharge_target_soc"
+    _default_value = 95.0
+
+    def __init__(self, entry_id: str, device_name: str, storage: Any) -> None:
+        super().__init__(entry_id, device_name, storage)
+        self._attr_name = "Precharge Target SOC"
+        self._attr_unique_id = f"{entry_id}_precharge_target_soc"
+        self.entity_id = "number.ems_precharge_target_soc"
+
+
+class EmsPriceStatsDaysNumber(_EmsStorageNumber):
+    """Rolling history window (days) for weekday price baseline."""
+
+    _attr_native_min_value = 7.0
+    _attr_native_max_value = 90.0
+    _attr_native_step = 1.0
+    _attr_icon = "mdi:calendar-range"
+    _attr_native_unit_of_measurement = "d"
+    _storage_field = "price_stats_days"
+    _default_value = 28.0
+    _is_int = True
+
+    def __init__(self, entry_id: str, device_name: str, storage: Any) -> None:
+        super().__init__(entry_id, device_name, storage)
+        self._attr_name = "Price Stats Days"
+        self._attr_unique_id = f"{entry_id}_price_stats_days"
+        self.entity_id = "number.ems_price_stats_days"

@@ -37,6 +37,10 @@ class EmsScheduleStorage:
         self.boiler_auto_temp_limit: float = 60.0
         self.min_arbitrage_profit: float = 0.0
         self.max_daily_discharge_kwh: float = 0.0
+        self.cheap_day_precharge_enabled: bool = False
+        self.precharge_min_saving: float = 0.25
+        self.precharge_target_soc: float = 95.0
+        self.price_stats_days: int = 28
         self.monthly_baselines: dict[str, dict[str, dict[str, Any]]] = {}
         self.price_history_by_date: dict[str, dict[str, Any]] = {}
 
@@ -111,6 +115,10 @@ class EmsScheduleStorage:
             self.max_daily_discharge_kwh = float(entry.options.get('max_daily_discharge_kwh', entry.data.get('max_daily_discharge_kwh', 0.0))) if entry else 0.0
             self.monthly_baselines = {}
             self.price_history_by_date = {}
+            self.cheap_day_precharge_enabled = bool(entry.options.get('cheap_day_precharge_enabled', entry.data.get('cheap_day_precharge_enabled', False))) if entry else False
+            self.precharge_min_saving = float(entry.options.get('precharge_min_saving', entry.data.get('precharge_min_saving', 0.25))) if entry else 0.25
+            self.precharge_target_soc = float(entry.options.get('precharge_target_soc', entry.data.get('precharge_target_soc', 95.0))) if entry else 95.0
+            self.price_stats_days = int(entry.options.get('price_stats_days', entry.data.get('price_stats_days', 28))) if entry else 28
         else:
             self._overrides = data.get("overrides", {})
             self._boiler_overrides = data.get("boiler_overrides", {})
@@ -141,6 +149,35 @@ class EmsScheduleStorage:
             self.monthly_baselines = raw_mb if isinstance(raw_mb, dict) else {}
             raw_ph = data.get("price_history_by_date", {})
             self.price_history_by_date = raw_ph if isinstance(raw_ph, dict) else {}
+            self.cheap_day_precharge_enabled = bool(
+                data.get(
+                    "cheap_day_precharge_enabled",
+                    entry.options.get("cheap_day_precharge_enabled", entry.data.get("cheap_day_precharge_enabled", False)) if entry else False,
+                )
+            )
+            try:
+                self.precharge_min_saving = float(
+                    data.get(
+                        "precharge_min_saving",
+                        entry.options.get("precharge_min_saving", entry.data.get("precharge_min_saving", 0.25)) if entry else 0.25,
+                    )
+                )
+                self.precharge_target_soc = float(
+                    data.get(
+                        "precharge_target_soc",
+                        entry.options.get("precharge_target_soc", entry.data.get("precharge_target_soc", 95.0)) if entry else 95.0,
+                    )
+                )
+                self.price_stats_days = int(
+                    data.get(
+                        "price_stats_days",
+                        entry.options.get("price_stats_days", entry.data.get("price_stats_days", 28)) if entry else 28,
+                    )
+                )
+            except (ValueError, TypeError):
+                self.precharge_min_saving = 0.25
+                self.precharge_target_soc = 95.0
+                self.price_stats_days = 28
         _LOGGER.debug(
             "EMS Schedule Storage loaded: %d dates with overrides for entry %s",
             len(self._overrides),
@@ -166,6 +203,10 @@ class EmsScheduleStorage:
             "max_daily_discharge_kwh": self.max_daily_discharge_kwh,
             "monthly_baselines": self.monthly_baselines,
             "price_history_by_date": self.price_history_by_date,
+            "cheap_day_precharge_enabled": self.cheap_day_precharge_enabled,
+            "precharge_min_saving": self.precharge_min_saving,
+            "precharge_target_soc": self.precharge_target_soc,
+            "price_stats_days": self.price_stats_days,
         })
 
     def record_daily_min_price(

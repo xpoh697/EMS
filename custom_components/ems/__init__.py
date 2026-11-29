@@ -96,12 +96,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     
     # Ensure any leftover platforms from an aborted/timed-out setup are cleanly unloaded
     try:
-        await hass.config_entries.async_unload_platforms(entry, ["sensor", "number", "select"])
+        await hass.config_entries.async_unload_platforms(entry, ["sensor", "number", "select", "switch"])
     except Exception as err:
         _LOGGER.debug("Non-critical error during cleanup of stale platforms: %s", err)
 
     # Forward entry setups to platforms
-    await hass.config_entries.async_forward_entry_setups(entry, ["sensor", "number", "select"])
+    await hass.config_entries.async_forward_entry_setups(entry, ["sensor", "number", "select", "switch"])
     
     return True
 
@@ -115,7 +115,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         except Exception as err:
             _LOGGER.error("Error shutting down BoilerController: %s", err)
 
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, ["sensor", "number", "select"])
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, ["sensor", "number", "select", "switch"])
     if unload_ok:
         if entry.entry_id in hass.data.get(DOMAIN, {}):
             hass.data[DOMAIN].pop(entry.entry_id)

@@ -2427,21 +2427,37 @@ class EmsDpSensor(SensorEntity):
                     "limit_reached": limit_export_to_monthly_pv,
                 }
 
-            cheap_day_precharge_enabled = bool(options.get(
-                CONF_CHEAP_DAY_PRECHARGE_ENABLED,
-                config.get(CONF_CHEAP_DAY_PRECHARGE_ENABLED, DEFAULT_CHEAP_DAY_PRECHARGE_ENABLED),
+            cheap_day_precharge_enabled = bool(getattr(
+                storage,
+                "cheap_day_precharge_enabled",
+                options.get(
+                    CONF_CHEAP_DAY_PRECHARGE_ENABLED,
+                    config.get(CONF_CHEAP_DAY_PRECHARGE_ENABLED, DEFAULT_CHEAP_DAY_PRECHARGE_ENABLED),
+                ),
             ))
-            precharge_min_saving = float(options.get(
-                CONF_PRECHARGE_MIN_SAVING,
-                config.get(CONF_PRECHARGE_MIN_SAVING, DEFAULT_PRECHARGE_MIN_SAVING),
+            precharge_min_saving = float(getattr(
+                storage,
+                "precharge_min_saving",
+                options.get(
+                    CONF_PRECHARGE_MIN_SAVING,
+                    config.get(CONF_PRECHARGE_MIN_SAVING, DEFAULT_PRECHARGE_MIN_SAVING),
+                ),
             ))
-            precharge_target_soc = float(options.get(
-                CONF_PRECHARGE_TARGET_SOC,
-                config.get(CONF_PRECHARGE_TARGET_SOC, DEFAULT_PRECHARGE_TARGET_SOC),
+            precharge_target_soc = float(getattr(
+                storage,
+                "precharge_target_soc",
+                options.get(
+                    CONF_PRECHARGE_TARGET_SOC,
+                    config.get(CONF_PRECHARGE_TARGET_SOC, DEFAULT_PRECHARGE_TARGET_SOC),
+                ),
             ))
-            price_stats_days = int(options.get(
-                CONF_PRICE_STATS_DAYS,
-                config.get(CONF_PRICE_STATS_DAYS, DEFAULT_PRICE_STATS_DAYS),
+            price_stats_days = int(getattr(
+                storage,
+                "price_stats_days",
+                options.get(
+                    CONF_PRICE_STATS_DAYS,
+                    config.get(CONF_PRICE_STATS_DAYS, DEFAULT_PRICE_STATS_DAYS),
+                ),
             ))
 
             today_date_str = now.strftime("%Y-%m-%d")
