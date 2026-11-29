@@ -647,7 +647,14 @@ def run_unified_dp(
                         _update_n(nsi, reward, ACT_GRID_CHARGE, chg)
 
                 # === SELF_CONSUME ===
-                if pv_deficit > 0.001 and usable_energy >= energy_step:
+                _sc_allowed = True
+                if config.prior_grid_charge_buy_price is not None:
+                    _eta_c = config.eta_charge if config.eta_charge > 0.0 else 1.0
+                    _eta_d = config.eta_discharge if config.eta_discharge > 0.0 else 1.0
+                    _stored_cost = (float(config.prior_grid_charge_buy_price) / (_eta_c * _eta_d)) + cycle_cost
+                    if buy_price <= _stored_cost:
+                        _sc_allowed = False
+                if _sc_allowed and pv_deficit > 0.001 and usable_energy >= energy_step:
                     needed_dc = pv_deficit / config.eta_discharge if config.eta_discharge > 0.0 else pv_deficit
                     max_sc = min(usable_energy, needed_dc)
                     max_sci = max(1, int(round(max_sc / energy_step)))
@@ -682,8 +689,9 @@ def run_unified_dp(
             if state_idx < min_end_idx:
                 continue
             usable_energy = state_idx * energy_step
-            reserve_energy = min(usable_energy, min_end_usable)
-            surplus_energy = max(0.0, usable_energy - min_end_usable)
+            effective_reserve_cap = max(min_end_usable, config.precharge_target_usable)
+            reserve_energy = min(usable_energy, effective_reserve_cap)
+            surplus_energy = max(0.0, usable_energy - effective_reserve_cap)
             total_value = value + reserve_energy * terminal_value_per_kwh + surplus_energy * config.min_sell_price
             if total_value > best_total_value_normal:
                 best_total_value_normal = total_value
@@ -1046,7 +1054,14 @@ def run_unified_dp(
                         _update(nsi, reward, ACT_GRID_CHARGE, chg)
 
             # === SELF_CONSUME: battery covers consumption deficit ===
-            if (not override_action or (mode_config and mode_config.discharge_to_house)) and pv_deficit > 0.001 and usable_energy >= energy_step and (target_nsi is None or target_nsi < state_idx):
+            _sc_allowed_2 = True
+            if not override and config.prior_grid_charge_buy_price is not None:
+                _eta_c = config.eta_charge if config.eta_charge > 0.0 else 1.0
+                _eta_d = config.eta_discharge if config.eta_discharge > 0.0 else 1.0
+                _stored_cost = (float(config.prior_grid_charge_buy_price) / (_eta_c * _eta_d)) + cycle_cost
+                if buy_price <= _stored_cost:
+                    _sc_allowed_2 = False
+            if _sc_allowed_2 and (not override_action or (mode_config and mode_config.discharge_to_house)) and pv_deficit > 0.001 and usable_energy >= energy_step and (target_nsi is None or target_nsi < state_idx):
                 needed_dc = pv_deficit / config.eta_discharge if config.eta_discharge > 0.0 else pv_deficit
                 max_sc = min(usable_energy, needed_dc)
                 
@@ -1098,8 +1113,9 @@ def run_unified_dp(
         if state_idx < min_end_idx:
             continue
         usable_energy = state_idx * energy_step
-        reserve_energy = min(usable_energy, min_end_usable)
-        surplus_energy = max(0.0, usable_energy - min_end_usable)
+        effective_reserve_cap = max(min_end_usable, config.precharge_target_usable)
+        reserve_energy = min(usable_energy, effective_reserve_cap)
+        surplus_energy = max(0.0, usable_energy - effective_reserve_cap)
         total_value = value + reserve_energy * terminal_value_per_kwh + surplus_energy * config.min_sell_price
         if total_value > best_total_value:
             best_total_value = total_value
@@ -1507,6 +1523,8 @@ def run_unified_dp(
                 ]
                 if gc_buys_all:
                     ref_cost = (max(gc_buys_all) / (eta_c * eta_d)) + cycle_cost
+                elif config.prior_grid_charge_buy_price is not None:
+                    ref_cost = (float(config.prior_grid_charge_buy_price) / (eta_c * eta_d)) + cycle_cost
                 else:
                     ref_cost = (terminal_value_per_kwh / eta_d) + cycle_cost
                 if (
