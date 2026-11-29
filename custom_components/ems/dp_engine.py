@@ -651,7 +651,13 @@ def run_unified_dp(
                 if config.prior_grid_charge_buy_price is not None:
                     _eta_c = config.eta_charge if config.eta_charge > 0.0 else 1.0
                     _eta_d = config.eta_discharge if config.eta_discharge > 0.0 else 1.0
-                    _stored_cost = (float(config.prior_grid_charge_buy_price) / (_eta_c * _eta_d)) + cycle_cost
+                    _future_min_buy = min((s.get("buy_price", 0.0) for s in scaled_slots[slot_idx:]), default=None)
+                    _base_buy = (
+                        min(float(config.prior_grid_charge_buy_price), float(_future_min_buy))
+                        if _future_min_buy is not None
+                        else float(config.prior_grid_charge_buy_price)
+                    )
+                    _stored_cost = (_base_buy / (_eta_c * _eta_d)) + cycle_cost
                     if buy_price <= _stored_cost:
                         _sc_allowed = False
                 if _sc_allowed and pv_deficit > 0.001 and usable_energy >= energy_step:
@@ -1058,7 +1064,13 @@ def run_unified_dp(
             if not override and config.prior_grid_charge_buy_price is not None:
                 _eta_c = config.eta_charge if config.eta_charge > 0.0 else 1.0
                 _eta_d = config.eta_discharge if config.eta_discharge > 0.0 else 1.0
-                _stored_cost = (float(config.prior_grid_charge_buy_price) / (_eta_c * _eta_d)) + cycle_cost
+                _future_min_buy = min((s.get("buy_price", 0.0) for s in scaled_slots[slot_idx:]), default=None)
+                _base_buy = (
+                    min(float(config.prior_grid_charge_buy_price), float(_future_min_buy))
+                    if _future_min_buy is not None
+                    else float(config.prior_grid_charge_buy_price)
+                )
+                _stored_cost = (_base_buy / (_eta_c * _eta_d)) + cycle_cost
                 if buy_price <= _stored_cost:
                     _sc_allowed_2 = False
             if _sc_allowed_2 and (not override_action or (mode_config and mode_config.discharge_to_house)) and pv_deficit > 0.001 and usable_energy >= energy_step and (target_nsi is None or target_nsi < state_idx):
@@ -1524,7 +1536,13 @@ def run_unified_dp(
                 if gc_buys_all:
                     ref_cost = (max(gc_buys_all) / (eta_c * eta_d)) + cycle_cost
                 elif config.prior_grid_charge_buy_price is not None:
-                    ref_cost = (float(config.prior_grid_charge_buy_price) / (eta_c * eta_d)) + cycle_cost
+                    _f_min = min((s.get("buy_price", 0.0) for s in scaled_slots[idx + 1:]), default=None)
+                    _base_b = (
+                        min(float(config.prior_grid_charge_buy_price), float(_f_min))
+                        if _f_min is not None
+                        else float(config.prior_grid_charge_buy_price)
+                    )
+                    ref_cost = (_base_b / (eta_c * eta_d)) + cycle_cost
                 else:
                     ref_cost = (terminal_value_per_kwh / eta_d) + cycle_cost
                 if (
