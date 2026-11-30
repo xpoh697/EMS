@@ -2994,7 +2994,7 @@ class EmsDpSensor(SensorEntity):
                         "hour": slot["hour"],
                         "pv_kwh": round(pv_surplus, 2),
                     })
-                elif pv_surplus_rate > 0.01:
+                elif pv_surplus_rate > 1e-4:
                     action = "normal"
 
             if idx == 0:
