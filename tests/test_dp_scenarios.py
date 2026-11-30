@@ -2494,6 +2494,40 @@ class TestFixedTariffSupport(unittest.TestCase):
         self.assertIn(13, sc_hours, "Hour 13 (pv=0.47, cons=0.47, buy=1.871) must stay in SELF_CONSUME (NORMAL)")
 
 
+    def test_near_zero_pv_surplus_at_expensive_hour_uses_self_consume(self):
+        """When pv=0.61, cons=0.60 (+0.01 kWh micro-surplus) at 13:00 @ 1.506 PLN, keep NORMAL, not IDLE."""
+        cfg = DPConfig(
+            battery_capacity=29.8,
+            battery_min_soc=11.0,
+            battery_min_soc_evening=17.0,
+            battery_min_soc_morning=11.0,
+            battery_max_charge_power=6.6,
+            battery_max_discharge_power=6.6,
+            min_sell_price=0.04,
+            min_discharge_price=1.80,
+            min_arbitrage_profit=2.00,
+            eta_charge=0.9338,
+            eta_discharge=0.9338,
+            prior_grid_charge_buy_price=0.80,
+        )
+        slots = [
+            {"date": "2026-12-01", "hour": 13, "buy_price": 1.506, "sell_price": 1.110, "pv_kwh": 0.61, "consumption_kwh": 0.60, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0},
+            {"date": "2026-12-01", "hour": 14, "buy_price": 2.240, "sell_price": 1.734, "pv_kwh": 0.20, "consumption_kwh": 0.56, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0},
+        ]
+        chg, dis, pvc, sc, pim, summary = run_unified_dp(
+            slots=slots,
+            current_usable=29.8 * (0.49 - 0.11),
+            usable_capacity=29.8 * 0.89,
+            cycle_cost=0.1254,
+            terminal_value_per_kwh=1.00,
+            min_end_usable=3.0,
+            config=cfg,
+        )
+        sc_hours = {s["hour"] for s in sc}
+        pvc_hours = {p["hour"] for p in pvc}
+        self.assertTrue(13 in sc_hours or 13 in pvc_hours, "Hour 13 (pv=0.61, cons=0.60, buy=1.506) must be NORMAL, not IDLE")
+
+
 if __name__ == "__main__":
     unittest.main()
 
