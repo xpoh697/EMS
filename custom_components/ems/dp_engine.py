@@ -1517,11 +1517,12 @@ def run_unified_dp(
                 + slot.get("ev_kwh", 0.0)
                 + slot.get("planned_boiler_kwh", 0.0)
             )
-            pv_def = max(0.0, total_cons - slot.get("pv_kwh", 0.0))
+            slot_pv = slot.get("pv_kwh", 0.0)
+            pv_def = max(0.0, total_cons - slot_pv)
             eta_d = config.eta_discharge if config.eta_discharge > 0.0 else 1.0
             eta_c = config.eta_charge if config.eta_charge > 0.0 else 1.0
             needed_dc = pv_def / eta_d
-            if 0.001 < pv_def and needed_dc < energy_step:
+            if (0.001 < pv_def or (slot_pv > 0.01 and total_cons >= slot_pv - 0.001)) and needed_dc < energy_step:
                 slot_min_soc = config.get_min_soc(slot.get("hour", 0), slot.get("date"))
                 min_slot_usable = max(
                     0.0,
