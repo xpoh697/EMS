@@ -2570,6 +2570,26 @@ class TestFixedTariffSupport(unittest.TestCase):
         self.assertLessEqual(dis_15["planned_export_kwh"], 2.1, "Export at 15:00 must be capped to solar surplus, not grid-charged reserve")
 
 
+    def test_extract_daily_min_prices_from_stats_groups_by_date(self):
+        """Recorder hourly stats extraction groups past dates (>=12h) and skips today."""
+        from datetime import timezone
+        from custom_components.ems.statistics import _extract_daily_min_prices_from_stats
+
+        # 2026-11-28 (14 hours) + 2026-11-29 (10 hours -> skipped) + 2026-11-30 (today -> skipped)
+        rows = [
+            {"start": 1795824000 + h * 3600, "min": 0.90 + (0.05 if h != 3 else -0.15)}
+            for h in range(14)
+        ] + [
+            {"start": 1795910400 + h * 3600, "mean": 0.80}
+            for h in range(10)
+        ] + [
+            {"start": 1795996800 + h * 3600, "min": 1.10}
+            for h in range(14)
+        ]
+        res = _extract_daily_min_prices_from_stats(rows, timezone.utc, "2026-11-30")
+        self.assertEqual(res, {"2026-11-28": 0.75})
+
+
 if __name__ == "__main__":
     unittest.main()
 

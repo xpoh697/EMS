@@ -238,3 +238,134 @@ async def async_get_monthly_counter_stats(
         month_start,
         now.tzinfo,
     )
+
+
+def _extract_daily_min_prices_from_stats(
+    stats_list: list,
+    tzinfo,
+    today_str: str,
+) -> dict[str, float]:
+    """Extract {date_str: min_price} from hourly recorder statistics rows."""
+    if not stats_list:
+        return {}
+    by_date: dict[str, list[float]] = {}
+    for row in stats_list:
+        val = row.get("min")
+        if val is None:
+            val = row.get("mean")
+        if val is None:
+            continue
+        try:
+            f_val = float(val)
+        except (ValueError, TypeError):
+            continue
+        start = row.get("start")
+        if isinstance(start, (int, float)):
+            entry_dt = datetime.fromtimestamp(start, tz=tzinfo)
+        elif isinstance(start, datetime):
+            entry_dt = start.astimezone(tzinfo)
+        else:
+            continue
+        d_str = entry_dt.strftime("%Y-%m-%d")
+        if d_str >= today_str:
+            continue
+        by_date.setdefault(d_str, []).append(f_val)
+
+    return {
+        d_str: round(min(vals), 4)
+        for d_str, vals in by_date.items()
+        if len(vals) >= 12
+    }
+
+
+def _extract_daily_min_prices_from_states(
+    states_list: list,
+    tzinfo,
+    today_str: str,
+) -> dict[str, float]:
+    """Extract {date_str: min_price} from recorder state_changes / significant_states."""
+    if not states_list:
+        return {}
+    by_date_hours: dict[str, set[int]] = {}
+    by_date_vals: dict[str, list[float]] = {}
+    for st in states_list:
+        raw_state = getattr(st, "state", None)
+        if raw_state in (None, "unknown", "unavailable", ""):
+            continue
+        try:
+            f_val = float(raw_state)
+        except (ValueError, TypeError):
+            continue
+        last_changed = getattr(st, "last_changed", None) or getattr(st, "last_updated", None)
+        if last_changed is None:
+            continue
+        local_dt = last_changed.astimezone(tzinfo)
+        d_str = local_dt.strftime("%Y-%m-%d")
+        if d_str >= today_str:
+            continue
+        by_date_hours.setdefault(d_str, set()).add(local_dt.hour)
+        by_date_vals.setdefault(d_str, []).append(f_val)
+
+    return {
+        d_str: round(min(vals), 4)
+        for d_str, vals in by_date_vals.items()
+        if len(by_date_hours.get(d_str, ())) >= 12
+    }
+
+
+async def async_get_daily_min_prices_from_history(
+    hass: HomeAssistant,
+    sensor_id: str,
+    days: int = 28,
+) -> dict[str, float]:
+    """Backfill historical daily minimum buy prices from HA Recorder (LTS first, states fallback)."""
+    if not sensor_id or "recorder" not in hass.config.components:
+        return {}
+
+    now = dt_util.now()
+    today_str = now.strftime("%Y-%m-%d")
+    start_time = now - timedelta(days=max(1, int(days)))
+    tzinfo = dt_util.DEFAULT_TIME_ZONE
+
+    # 1. Try Long-Term Statistics (covers full 28+ days even beyond purge_keep_days)
+    try:
+        from homeassistant.components.recorder.statistics import statistics_during_period
+        from homeassistant.components.recorder import get_instance
+
+        stats = await get_instance(hass).async_add_executor_job(
+            statistics_during_period,
+            hass,
+            start_time,
+            now,
+            {sensor_id},
+            "hour",
+            None,
+            {"min", "mean"},
+        )
+        rows = stats.get(sensor_id, []) if isinstance(stats, dict) else []
+        res = _extract_daily_min_prices_from_stats(rows, tzinfo, today_str)
+        if res:
+            return res
+    except Exception as err:
+        _LOGGER.debug("EMS LTS price history lookup failed for %s: %s", sensor_id, err)
+
+    # 2. Fallback to Recorder state history (up to purge_keep_days, typically 10-30 days)
+    try:
+        from homeassistant.components.recorder.history import get_significant_states
+        from homeassistant.components.recorder import get_instance
+
+        hist = await get_instance(hass).async_add_executor_job(
+            get_significant_states,
+            hass,
+            start_time,
+            now,
+            [sensor_id],
+            None,
+            True,
+            True,
+        )
+        states_list = hist.get(sensor_id, []) if isinstance(hist, dict) else []
+        return _extract_daily_min_prices_from_states(states_list, tzinfo, today_str)
+    except Exception as err:
+        _LOGGER.debug("EMS state price history lookup failed for %s: %s", sensor_id, err)
+        return {}

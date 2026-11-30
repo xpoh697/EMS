@@ -7494,9 +7494,58 @@ class EmsWeekdayPriceBaselineSensor(SensorEntity):
         return self._attrs
 
     async def async_added_to_hass(self) -> None:
-        """Populate initial state from storage on startup."""
+        """Populate initial state from storage on startup and backfill missing history."""
         await super().async_added_to_hass()
         self.async_refresh_from_storage(write_state=False)
+        self.hass.async_create_task(self._async_backfill_from_recorder())
+
+    async def _async_backfill_from_recorder(self) -> None:
+        """Backfill missing daily min buy prices from HA Recorder history."""
+        entry_bus = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {})
+        storage = entry_bus.get("storage")
+        if storage is None:
+            return
+        options = self._entry.options
+        config = self._entry.data
+        buy_mode = options.get(CONF_PRICE_BUY_MODE, config.get(CONF_PRICE_BUY_MODE, DEFAULT_PRICE_MODE))
+        if buy_mode != PRICE_MODE_SENSOR:
+            return
+        price_buy_sensor_id = options.get(CONF_PRICE_BUY_SENSOR, config.get(CONF_PRICE_BUY_SENSOR))
+        if not price_buy_sensor_id:
+            return
+        stats_days = int(getattr(storage, "price_stats_days", DEFAULT_PRICE_STATS_DAYS))
+        if len(storage.price_history_by_date) >= max(7, stats_days - 2):
+            return
+
+        from datetime import date as _date
+        from .statistics import async_get_daily_min_prices_from_history
+
+        hist_map = await async_get_daily_min_prices_from_history(
+            self.hass, price_buy_sensor_id, days=stats_days
+        )
+        if not hist_map:
+            return
+
+        added = 0
+        for d_str, min_buy in hist_map.items():
+            if d_str in storage.price_history_by_date:
+                continue
+            try:
+                wd = _date.fromisoformat(d_str).weekday()
+            except ValueError:
+                continue
+            storage.price_history_by_date[d_str] = {
+                "weekday": wd,
+                "min_buy": round(float(min_buy), 4),
+            }
+            added += 1
+
+        if added > 0:
+            await storage.async_save()
+            self.async_refresh_from_storage(write_state=True)
+            dp_sensor = entry_bus.get("dp_sensor")
+            if dp_sensor is not None and hasattr(dp_sensor, "async_update_strategy"):
+                self.hass.async_create_task(dp_sensor.async_update_strategy())
 
     def async_refresh_from_storage(self, write_state: bool = True) -> None:
         """Refresh state and attributes from storage and DP precharge snapshot."""
