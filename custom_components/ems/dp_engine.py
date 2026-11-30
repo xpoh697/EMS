@@ -1201,10 +1201,34 @@ def run_unified_dp(
             if has_blocked_dis:
                 new_slots = [dict(s) for s in slots]
                 blocked_count = 0
+                # If no GRID_CHARGE is planned in this horizon (blocked solely by prior_grid_charge_buy_price),
+                # still allow selling up to the solar PV surplus accumulated before the peak slot.
+                pv_surplus_pool = 0.0
+                allow_pv_passthrough = (not gc_indices) and (config.prior_grid_charge_buy_price is not None)
+                min_exp_step = max(0.15, float(config.min_energy_to_discharge or 0.0))
                 for i in range(n_slots):
-                    if not scaled_slots[i].get("override") and _low_spread_before_gc(i):
-                        new_slots[i]["max_discharge_energy"] = 0.0
+                    s_i = scaled_slots[i]
+                    s_cons = (
+                        s_i.get("consumption_kwh", 0.0)
+                        + s_i.get("ev_kwh", 0.0)
+                        + s_i.get("planned_boiler_kwh", 0.0)
+                    )
+                    s_pv = s_i.get("pv_kwh", 0.0)
+                    if not s_i.get("override") and _low_spread_before_gc(i):
+                        if allow_pv_passthrough and types_by_slot[i] == ACT_DIS and amounts_by_slot[i] > 0.0 and pv_surplus_pool >= min_exp_step:
+                            # Cap grid export at accumulated solar surplus (home deficit in slot i can still use battery)
+                            home_def_i = max(0.0, s_cons - s_pv)
+                            allowed_pv_dis = round(pv_surplus_pool + home_def_i, 1)
+                            prev_cap = new_slots[i].get("max_discharge_energy")
+                            new_slots[i]["max_discharge_energy"] = (
+                                min(float(prev_cap), allowed_pv_dis) if prev_cap is not None else allowed_pv_dis
+                            )
+                            pv_surplus_pool = 0.0
+                        else:
+                            new_slots[i]["max_discharge_energy"] = 0.0
                         blocked_count += 1
+                    if allow_pv_passthrough and s_pv > s_cons:
+                        pv_surplus_pool += (s_pv - s_cons)
                 _LOGGER.debug(
                     "EMS DP: Blocked %d discharge slot(s) before subsequent GRID_CHARGE (spread < min_arbitrage_profit=%.2f). Re-running DP.",
                     blocked_count,

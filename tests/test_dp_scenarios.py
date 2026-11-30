@@ -2528,6 +2528,48 @@ class TestFixedTariffSupport(unittest.TestCase):
         self.assertTrue(13 in sc_hours or 13 in pvc_hours, "Hour 13 (pv=0.61, cons=0.60, buy=1.506) must be NORMAL, not IDLE")
 
 
+    def test_pv_surplus_stored_and_sold_at_peak_despite_prior_grid_charge(self):
+        """Solar PV surplus (09:00-12:00 @ 1.00-1.60) should charge battery and sell at 15:00 @ 2.34 even with prior_gc=0.80."""
+        cfg = DPConfig(
+            battery_capacity=29.8,
+            battery_min_soc=11.0,
+            battery_min_soc_evening=17.0,
+            battery_min_soc_morning=11.0,
+            battery_max_charge_power=6.6,
+            battery_max_discharge_power=6.6,
+            min_sell_price=0.04,
+            min_discharge_price=1.80,
+            min_arbitrage_profit=2.00,
+            eta_charge=0.9338,
+            eta_discharge=0.9338,
+            prior_grid_charge_buy_price=0.80,
+        )
+        slots = [
+            {"date": "2026-12-01", "hour": 9, "buy_price": 2.25, "sell_price": 1.62, "pv_kwh": 0.72, "consumption_kwh": 0.53, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0},
+            {"date": "2026-12-01", "hour": 10, "buy_price": 2.03, "sell_price": 1.19, "pv_kwh": 1.03, "consumption_kwh": 0.50, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0},
+            {"date": "2026-12-01", "hour": 11, "buy_price": 1.94, "sell_price": 1.12, "pv_kwh": 1.20, "consumption_kwh": 0.46, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0},
+            {"date": "2026-12-01", "hour": 12, "buy_price": 1.80, "sell_price": 0.99, "pv_kwh": 1.06, "consumption_kwh": 0.61, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0},
+            {"date": "2026-12-01", "hour": 15, "buy_price": 2.97, "sell_price": 2.34, "pv_kwh": 0.0, "consumption_kwh": 0.40, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0},
+        ] + [
+            {"date": "2026-12-01", "hour": h, "buy_price": 2.60, "sell_price": 1.90, "pv_kwh": 0.0, "consumption_kwh": 0.85, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0}
+            for h in range(16, 24)
+        ]
+        chg, dis, pvc, sc, pim, summary = run_unified_dp(
+            slots=slots,
+            current_usable=29.8 * (0.49 - 0.11),
+            usable_capacity=29.8 * 0.89,
+            cycle_cost=0.1254,
+            terminal_value_per_kwh=1.00,
+            min_end_usable=3.0,
+            config=cfg,
+        )
+        pvc_hours = {p["hour"] for p in pvc}
+        dis_15 = next((d for d in dis if d["hour"] == 15), None)
+        self.assertTrue(len(pvc_hours) >= 2, f"Expected PV_CHARGE in morning/midday, got {pvc_hours}")
+        self.assertIsNotNone(dis_15, "Expected 15:00 @ 2.34 to export the stored solar surplus")
+        self.assertLessEqual(dis_15["planned_export_kwh"], 2.1, "Export at 15:00 must be capped to solar surplus, not grid-charged reserve")
+
+
 if __name__ == "__main__":
     unittest.main()
 
