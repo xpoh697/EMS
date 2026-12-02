@@ -2407,9 +2407,13 @@ class EmsDpSensor(SensorEntity):
                 self.hass.data.get(DOMAIN, {}).get("tomorrow_is_forecast", tomorrow_source == "pradcast_forecast")
             )
 
-            limit_export_to_monthly_pv = bool(options.get(
-                CONF_LIMIT_EXPORT_TO_MONTHLY_PV,
-                config.get(CONF_LIMIT_EXPORT_TO_MONTHLY_PV, DEFAULT_LIMIT_EXPORT_TO_MONTHLY_PV),
+            limit_export_to_monthly_pv = bool(getattr(
+                storage,
+                "limit_export_to_monthly_pv",
+                options.get(
+                    CONF_LIMIT_EXPORT_TO_MONTHLY_PV,
+                    config.get(CONF_LIMIT_EXPORT_TO_MONTHLY_PV, DEFAULT_LIMIT_EXPORT_TO_MONTHLY_PV),
+                ),
             ))
             monthly_tracker = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {}).get("monthly_export_tracker")
             monthly_export_remaining_kwh = 0.0
@@ -3320,7 +3324,15 @@ class EmsSchedulerSensor(SensorEntity):
         """Return (blocked, reason) when monthly PV-balanced export quota is exhausted or unavailable."""
         config = self._entry.data
         options = self._entry.options
-        enabled = bool(options.get(
+        storage = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {}).get("storage")
+        enabled = bool(getattr(
+            storage,
+            "limit_export_to_monthly_pv",
+            options.get(
+                CONF_LIMIT_EXPORT_TO_MONTHLY_PV,
+                config.get(CONF_LIMIT_EXPORT_TO_MONTHLY_PV, DEFAULT_LIMIT_EXPORT_TO_MONTHLY_PV),
+            ),
+        )) if storage is not None else bool(options.get(
             CONF_LIMIT_EXPORT_TO_MONTHLY_PV,
             config.get(CONF_LIMIT_EXPORT_TO_MONTHLY_PV, DEFAULT_LIMIT_EXPORT_TO_MONTHLY_PV),
         ))
@@ -7233,6 +7245,9 @@ class EmsMonthlySellableEnergySensor(RestoreSensor, SensorEntity):
         return None
 
     async def async_prepare(self) -> None:
+        _st = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {}).get("storage")
+        if _st is not None and hasattr(_st, "limit_export_to_monthly_pv"):
+            self._limit_enabled = bool(_st.limit_export_to_monthly_pv)
         """Initialize baselines from storage and HA long-term statistics."""
         await self.async_refresh_from_lts(save_fallback=True)
         self._recompute_balance(notify_bus=False)

@@ -38,6 +38,7 @@ class EmsScheduleStorage:
         self.min_arbitrage_profit: float = 0.0
         self.max_daily_discharge_kwh: float = 0.0
         self.cheap_day_precharge_enabled: bool = False
+        self.limit_export_to_monthly_pv: bool = False
         self.precharge_min_saving: float = 0.25
         self.precharge_target_soc: float = 95.0
         self.price_stats_days: int = 28
@@ -119,6 +120,7 @@ class EmsScheduleStorage:
             self.monthly_baselines = {}
             self.price_history_by_date = {}
             self.cheap_day_precharge_enabled = bool(entry.options.get('cheap_day_precharge_enabled', entry.data.get('cheap_day_precharge_enabled', False))) if entry else False
+            self.limit_export_to_monthly_pv = bool(entry.options.get('limit_export_to_monthly_pv', entry.data.get('limit_export_to_monthly_pv', False))) if entry else False
             self.precharge_min_saving = float(entry.options.get('precharge_min_saving', entry.data.get('precharge_min_saving', 0.25))) if entry else 0.25
             self.precharge_target_soc = float(entry.options.get('precharge_target_soc', entry.data.get('precharge_target_soc', 95.0))) if entry else 95.0
             self.price_stats_days = int(entry.options.get('price_stats_days', entry.data.get('price_stats_days', 28))) if entry else 28
@@ -159,6 +161,12 @@ class EmsScheduleStorage:
                 data.get(
                     "cheap_day_precharge_enabled",
                     entry.options.get("cheap_day_precharge_enabled", entry.data.get("cheap_day_precharge_enabled", False)) if entry else False,
+                )
+            )
+            self.limit_export_to_monthly_pv = bool(
+                data.get(
+                    "limit_export_to_monthly_pv",
+                    entry.options.get("limit_export_to_monthly_pv", entry.data.get("limit_export_to_monthly_pv", False)) if entry else False,
                 )
             )
             try:
@@ -222,6 +230,7 @@ class EmsScheduleStorage:
             "monthly_baselines": self.monthly_baselines,
             "price_history_by_date": self.price_history_by_date,
             "cheap_day_precharge_enabled": self.cheap_day_precharge_enabled,
+            "limit_export_to_monthly_pv": self.limit_export_to_monthly_pv,
             "precharge_min_saving": self.precharge_min_saving,
             "precharge_target_soc": self.precharge_target_soc,
             "price_stats_days": self.price_stats_days,

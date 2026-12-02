@@ -21,6 +21,7 @@ async def async_setup_entry(
     storage = hass.data[DOMAIN][entry.entry_id]["storage"]
     async_add_entities([
         EmsCheapDayPrechargeSwitch(entry.entry_id, entry.title, storage),
+        EmsLimitExportMonthlyPvSwitch(entry.entry_id, entry.title, storage),
     ])
 
 
@@ -68,3 +69,54 @@ class EmsCheapDayPrechargeSwitch(SwitchEntity):
         await self._storage.async_save()
         self.async_write_ha_state()
         self.hass.bus.async_fire("ems_schedule_updated")
+
+
+class EmsLimitExportMonthlyPvSwitch(SwitchEntity):
+    """Switch to enable/disable monthly PV-balanced grid export limit."""
+
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:transmission-tower-export"
+
+    def __init__(self, entry_id: str, device_name: str, storage: Any) -> None:
+        """Initialize the monthly PV export limit switch."""
+        self._entry_id = entry_id
+        self._device_name = device_name
+        self._storage = storage
+        self._attr_name = "Limit Export to Monthly PV"
+        self._attr_unique_id = f"{entry_id}_limit_export_to_monthly_pv"
+        self.entity_id = "switch.ems_limit_export_to_monthly_pv"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return device registry information."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._entry_id)},
+            name=self._device_name,
+            manufacturer="Energy Trader System",
+            model="EMS Controller",
+            sw_version=VERSION,
+        )
+
+    @property
+    def is_on(self) -> bool:
+        """Return True if monthly PV export limit is enabled."""
+        return bool(getattr(self._storage, "limit_export_to_monthly_pv", False))
+
+    async def _async_set_state(self, enabled: bool) -> None:
+        self._storage.limit_export_to_monthly_pv = enabled
+        await self._storage.async_save()
+        self.async_write_ha_state()
+        tracker = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {}).get("monthly_export_tracker")
+        if tracker is not None:
+            tracker._limit_enabled = enabled
+            tracker._recompute_balance(notify_bus=True)
+            tracker.async_write_ha_state()
+        self.hass.bus.async_fire("ems_schedule_updated")
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Turn on monthly PV export limit."""
+        await self._async_set_state(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Turn off monthly PV export limit."""
+        await self._async_set_state(False)
