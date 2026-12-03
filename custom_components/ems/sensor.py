@@ -2507,8 +2507,7 @@ class EmsDpSensor(SensorEntity):
                 self.hass.async_create_task(storage.async_save())
             winter_preservation_enabled = bool(getattr(storage, "winter_preservation_enabled", False))
             preservation_target_soc = 0.0
-            eff_min_bat_soc_evening = min_bat_soc_evening
-            eff_min_bat_soc_morning = min_bat_soc_morning
+            storage_floor_soc = 0.0
             is_fixed_buy = (
                 options.get(CONF_PRICE_BUY_MODE, config.get(CONF_PRICE_BUY_MODE, DEFAULT_PRICE_MODE))
                 == PRICE_MODE_FIXED
@@ -2516,10 +2515,8 @@ class EmsDpSensor(SensorEntity):
             if winter_preservation_enabled and (
                 is_fixed_buy or (buy_prices_today and (max(buy_prices_today) - min(buy_prices_today)) < 0.05)
             ):
-                _stor_soc = float(getattr(storage, "storage_target_soc", 50.0))
-                eff_min_bat_soc_evening = max(min_bat_soc_evening, _stor_soc)
-                eff_min_bat_soc_morning = max(min_bat_soc_morning, _stor_soc)
-                preservation_target_soc = 100.0 if storage.needs_balancing(now) else _stor_soc
+                storage_floor_soc = float(getattr(storage, "storage_target_soc", 50.0))
+                preservation_target_soc = 100.0 if storage.needs_balancing(now) else storage_floor_soc
 
             import functools
             func = functools.partial(
@@ -2548,8 +2545,8 @@ class EmsDpSensor(SensorEntity):
                 planned_boiler_tomorrow,
                 self._boiler_average_profile_today,
                 self._boiler_average_profile_tomorrow,
-                min_bat_soc_evening=eff_min_bat_soc_evening,
-                min_bat_soc_morning=eff_min_bat_soc_morning,
+                min_bat_soc_evening=min_bat_soc_evening,
+                min_bat_soc_morning=min_bat_soc_morning,
                 min_arbitrage_profit=storage.min_arbitrage_profit,
                 max_daily_discharge_kwh=max_daily_discharge_kwh,
                 already_sold_today=already_sold_today,
@@ -2564,6 +2561,7 @@ class EmsDpSensor(SensorEntity):
                 expected_post_horizon_buy=expected_post_horizon_buy,
                 prior_grid_charge_buy_price=prior_grid_charge_buy_price,
                 preservation_target_soc=preservation_target_soc,
+                storage_floor_soc=storage_floor_soc,
             )
             result = await self.hass.async_add_executor_job(func)
 
@@ -2703,6 +2701,7 @@ class EmsDpSensor(SensorEntity):
         expected_post_horizon_buy: float | None = None,
         prior_grid_charge_buy_price: float | None = None,
         preservation_target_soc: float = 0.0,
+        storage_floor_soc: float = 0.0,
     ) -> dict[str, Any]:
         """Build grid of slots and call DP core helper."""
         from . import dp_engine
@@ -2867,8 +2866,8 @@ class EmsDpSensor(SensorEntity):
             battery_min_soc=int(round(base_min_soc)),
             battery_capacity=capacity,
             min_energy_to_discharge=min_energy_to_discharge,
-            battery_min_soc_evening=min_bat_soc_evening,
-            battery_min_soc_morning=min_bat_soc_morning,
+            battery_min_soc_evening=max(min_bat_soc_evening, storage_floor_soc),
+            battery_min_soc_morning=max(min_bat_soc_morning, storage_floor_soc),
             min_arbitrage_profit=min_arbitrage_profit,
             eta_charge=live_eta_charge,
             eta_discharge=live_eta_discharge,
