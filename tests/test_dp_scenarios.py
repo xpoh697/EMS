@@ -2681,6 +2681,39 @@ class TestFixedTariffSupport(unittest.TestCase):
         self.assertEqual(chg_hours[:2], [10, 11], f"Balancing charge should run consecutively from earliest slots, got {chg_hours}")
 
 
+    def test_winter_preservation_37_slots_charges_first_slot_without_shifting(self):
+        """With 37 flat-tariff slots and preservation_floor_usable > 0, slot 1 must strictly beat slot 2 (no hourly shift)."""
+        cfg = DPConfig(
+            battery_capacity=16.6,
+            battery_min_soc=12.0,
+            battery_min_soc_evening=17.0,
+            battery_min_soc_morning=12.0,
+            battery_max_charge_power=6.5,
+            battery_max_discharge_power=6.498,
+            min_sell_price=0.10,
+            min_discharge_price=0.60,
+            min_arbitrage_profit=1.00,
+            eta_charge=0.93,
+            eta_discharge=0.93,
+            preservation_floor_usable=16.6 * 0.88,
+        )
+        slots = [
+            {"date": "2026-12-03" if i < 13 else "2026-12-04", "hour": (11 + i) % 24, "buy_price": 1.20, "sell_price": 0.15, "pv_kwh": 0.05, "consumption_kwh": 0.4, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0}
+            for i in range(37)
+        ]
+        chg, dis, pvc, sc, pim, summary = run_unified_dp(
+            slots=slots,
+            current_usable=16.6 * (0.20 - 0.12),
+            usable_capacity=16.6 * 0.88,
+            cycle_cost=0.076,
+            terminal_value_per_kwh=1.276,
+            min_end_usable=0.0,
+            config=cfg,
+        )
+        chg_hours = [c["hour"] for c in chg]
+        self.assertEqual(chg_hours[:3], [11, 12, 13], f"Expected immediate charge at [11, 12, 13], got {chg_hours}")
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -156,6 +156,20 @@ def _compute_discharge_context(
     return higher_sell_cap, night_replacement_ok
 
 
+def _grid_charge_tie_breaker(
+    slot_idx: int,
+    n_slots: int,
+    chg: float,
+    config: DPConfig,
+) -> float:
+    """Prefer current slot (slot_idx=1) strictly over later slots."""
+    if slot_idx == 1:
+        return 1e-4 * chg
+    if config.preservation_floor_usable > 0.0:
+        return 1e-6 * max(0, n_slots - slot_idx) * chg
+    return 0.0
+
+
 def _compute_arbitrage_gc_cap(
     max_gc: float,
     buy_price: float,
@@ -652,10 +666,7 @@ def run_unified_dp(
                         grid_part = max(0.0, chg - pv_surplus)
                         net_chg = grid_part / config.eta_charge if config.eta_charge > 0.0 else grid_part
                         reward = - buy_price * (net_chg + pv_deficit)
-                        if slot_idx == 1:
-                            reward += 1e-4 * chg
-                        elif config.preservation_floor_usable > 0.0:
-                            reward += 1e-5 * (n_slots - slot_idx) * chg
+                        reward += _grid_charge_tie_breaker(slot_idx, n_slots, chg, config)
                         _update_n(nsi, reward, ACT_GRID_CHARGE, chg)
 
                 # === SELF_CONSUME ===
@@ -1056,10 +1067,7 @@ def run_unified_dp(
                         grid_part = max(0.0, chg - pv_surplus)
                         net_chg = grid_part / config.eta_charge if config.eta_charge > 0.0 else grid_part
                         reward = - buy_price * (net_chg + pv_deficit)
-                        if slot_idx == 1:
-                            reward += 1e-4 * chg
-                        elif config.preservation_floor_usable > 0.0:
-                            reward += 1e-5 * (n_slots - slot_idx) * chg
+                        reward += _grid_charge_tie_breaker(slot_idx, n_slots, chg, config)
                         _update(nsi, reward, ACT_GRID_CHARGE, chg)
                 else:
                     min_ci = 1 if (slot_idx == 1 or avail_cap < config.min_energy_to_discharge) else (max(1, int(round(config.min_energy_to_discharge / energy_step))) if config.min_energy_to_discharge > 0 else 1)
@@ -1069,10 +1077,7 @@ def run_unified_dp(
                         grid_part = max(0.0, chg - pv_surplus)
                         net_chg = grid_part / config.eta_charge if config.eta_charge > 0.0 else grid_part
                         reward = - buy_price * (net_chg + pv_deficit)
-                        if slot_idx == 1:
-                            reward += 1e-4 * chg
-                        elif config.preservation_floor_usable > 0.0:
-                            reward += 1e-5 * (n_slots - slot_idx) * chg
+                        reward += _grid_charge_tie_breaker(slot_idx, n_slots, chg, config)
                         _update(nsi, reward, ACT_GRID_CHARGE, chg)
 
             # === SELF_CONSUME: battery covers consumption deficit ===
