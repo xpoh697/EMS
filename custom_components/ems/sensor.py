@@ -740,6 +740,14 @@ async def async_setup_entry(
     hass.data[DOMAIN][entry.entry_id]["weekday_baseline_sensor"] = weekday_baseline_sensor
     entities.append(weekday_baseline_sensor)
 
+    balancing_sensor = EmsDaysSinceLastBalancingSensor(
+        entry.entry_id,
+        entry.title,
+        entry,
+    )
+    hass.data[DOMAIN][entry.entry_id]["balancing_sensor"] = balancing_sensor
+    entities.append(balancing_sensor)
+
     if bat_soc_entity_id:
         entities.append(
             EmsDpSensor(
@@ -2501,7 +2509,13 @@ class EmsDpSensor(SensorEntity):
             preservation_target_soc = 0.0
             eff_min_bat_soc_evening = min_bat_soc_evening
             eff_min_bat_soc_morning = min_bat_soc_morning
-            if winter_preservation_enabled:
+            is_fixed_buy = (
+                options.get(CONF_PRICE_BUY_MODE, config.get(CONF_PRICE_BUY_MODE, DEFAULT_PRICE_MODE))
+                == PRICE_MODE_FIXED
+            )
+            if winter_preservation_enabled and (
+                is_fixed_buy or (buy_prices_today and (max(buy_prices_today) - min(buy_prices_today)) < 0.05)
+            ):
                 _stor_soc = float(getattr(storage, "storage_target_soc", 50.0))
                 eff_min_bat_soc_evening = max(min_bat_soc_evening, _stor_soc)
                 eff_min_bat_soc_morning = max(min_bat_soc_morning, _stor_soc)
@@ -2579,6 +2593,9 @@ class EmsDpSensor(SensorEntity):
             baseline_sensor = entry_bus.get("weekday_baseline_sensor")
             if baseline_sensor is not None:
                 baseline_sensor.async_refresh_from_storage()
+            balancing_sensor = entry_bus.get("balancing_sensor")
+            if balancing_sensor is not None:
+                balancing_sensor.async_refresh_from_storage()
 
             if is_emergency:
                 self._state = "bat_emergency"
@@ -7652,6 +7669,91 @@ class EmsWeekdayPriceBaselineSensor(SensorEntity):
             "weekday_medians": stats_info.get("weekday_medians", {}),
             "weekday_sample_counts": stats_info.get("weekday_sample_counts", {}),
             "recorded_dates_count": stats_info.get("recorded_dates_count", 0),
+        }
+        if write_state and self.hass is not None:
+            self.async_write_ha_state()
+
+
+class EmsDaysSinceLastBalancingSensor(SensorEntity):
+    """Diagnostic sensor showing days elapsed since the battery last reached >= 99% SOC."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = "d"
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:battery-clock-outline"
+
+    def __init__(self, entry_id: str, device_name: str, entry: ConfigEntry) -> None:
+        """Initialize the days since last balancing sensor."""
+        self._entry_id = entry_id
+        self._device_name = device_name
+        self._entry = entry
+        self._attr_name = "Days Since Last Balancing"
+        self._attr_unique_id = f"{entry_id}_days_since_last_balancing"
+        self.entity_id = "sensor.ems_days_since_last_balancing"
+        self._state: float | None = None
+        self._attrs: dict[str, Any] = {}
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return device registry information."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._entry_id)},
+            name=self._device_name,
+            manufacturer="Energy Trader System",
+            model="EMS Controller",
+            sw_version=VERSION,
+        )
+
+    @property
+    def native_value(self) -> float | None:
+        """Return days elapsed since last >= 99% SOC."""
+        return self._state
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return last balancing date, achieved SOC, and interval settings."""
+        return self._attrs
+
+    async def async_added_to_hass(self) -> None:
+        """Populate initial state from storage on startup."""
+        await super().async_added_to_hass()
+        self.async_refresh_from_storage(write_state=False)
+
+    def async_refresh_from_storage(self, write_state: bool = True) -> None:
+        """Refresh state and attributes from storage."""
+        entry_bus = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {})
+        storage = entry_bus.get("storage")
+        now = dt_util.now()
+
+        days_elapsed: float | None = None
+        last_ts: str | None = None
+        last_soc: float | None = None
+        interval_days = 14
+        balancing_due = False
+        winter_enabled = False
+
+        if storage is not None:
+            last_ts = getattr(storage, "last_full_soc_ts", None)
+            last_soc = getattr(storage, "last_full_soc_value", None)
+            interval_days = int(getattr(storage, "balancing_interval_days", 14))
+            balancing_due = bool(storage.needs_balancing(now))
+            winter_enabled = bool(getattr(storage, "winter_preservation_enabled", False))
+            if last_ts:
+                try:
+                    prev_dt = datetime.fromisoformat(last_ts)
+                    if prev_dt.tzinfo is None:
+                        prev_dt = prev_dt.replace(tzinfo=now.tzinfo)
+                    days_elapsed = round(max(0.0, (now - prev_dt).total_seconds() / 86400.0), 1)
+                except (ValueError, TypeError):
+                    days_elapsed = None
+
+        self._state = days_elapsed
+        self._attrs = {
+            "last_full_soc_date": last_ts,
+            "last_full_soc": last_soc,
+            "balancing_interval_days": interval_days,
+            "balancing_due": balancing_due,
+            "winter_preservation_enabled": winter_enabled,
         }
         if write_state and self.hass is not None:
             self.async_write_ha_state()

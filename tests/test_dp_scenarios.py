@@ -2640,6 +2640,9 @@ class TestFixedTariffSupport(unittest.TestCase):
         t0 = datetime(2026, 12, 1, 3, 0, tzinfo=timezone.utc)
         self.assertTrue(st.needs_balancing(t0))
         self.assertTrue(st.update_last_full_soc(99.2, t0))
+        self.assertEqual(st.last_full_soc_value, 99.2)
+        self.assertTrue(st.update_last_full_soc(100.0, t0 + timedelta(minutes=10)))
+        self.assertEqual(st.last_full_soc_value, 100.0)
         self.assertFalse(st.needs_balancing(t0 + timedelta(days=5)))
         self.assertTrue(st.needs_balancing(t0 + timedelta(days=15)))
 

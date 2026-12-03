@@ -43,6 +43,7 @@ class EmsScheduleStorage:
         self.storage_target_soc: float = 50.0
         self.balancing_interval_days: int = 14
         self.last_full_soc_ts: str | None = None
+        self.last_full_soc_value: float | None = None
         self.precharge_min_saving: float = 0.25
         self.precharge_target_soc: float = 95.0
         self.price_stats_days: int = 28
@@ -135,6 +136,7 @@ class EmsScheduleStorage:
             self.storage_target_soc = 50.0
             self.balancing_interval_days = 14
             self.last_full_soc_ts = None
+            self.last_full_soc_value = None
         else:
             self._overrides = data.get("overrides", {})
             self._boiler_overrides = data.get("boiler_overrides", {})
@@ -221,6 +223,11 @@ class EmsScheduleStorage:
                 self.balancing_interval_days = 14
             raw_lfs = data.get("last_full_soc_ts")
             self.last_full_soc_ts = str(raw_lfs) if raw_lfs else None
+            raw_lfv = data.get("last_full_soc_value")
+            try:
+                self.last_full_soc_value = float(raw_lfv) if raw_lfv is not None else None
+            except (ValueError, TypeError):
+                self.last_full_soc_value = None
         _LOGGER.debug(
             "EMS Schedule Storage loaded: %d dates with overrides for entry %s",
             len(self._overrides),
@@ -258,21 +265,27 @@ class EmsScheduleStorage:
             "storage_target_soc": self.storage_target_soc,
             "balancing_interval_days": self.balancing_interval_days,
             "last_full_soc_ts": self.last_full_soc_ts,
+            "last_full_soc_value": self.last_full_soc_value,
         })
 
     def update_last_full_soc(self, current_soc: float, now_dt: Any) -> bool:
-        """Record timestamp when battery reaches >= 99% SOC (throttled to 1h)."""
-        if float(current_soc) < 99.0:
+        """Record timestamp and SOC when battery reaches >= 99% SOC (throttled to 1h unless SOC increases)."""
+        cur = round(float(current_soc), 1)
+        if cur < 99.0:
             return False
         if self.last_full_soc_ts:
             try:
                 from datetime import datetime
                 prev_dt = datetime.fromisoformat(self.last_full_soc_ts)
                 if (now_dt - prev_dt).total_seconds() < 3600:
+                    if self.last_full_soc_value is None or cur > self.last_full_soc_value:
+                        self.last_full_soc_value = cur
+                        return True
                     return False
             except (ValueError, TypeError):
                 pass
         self.last_full_soc_ts = now_dt.isoformat()
+        self.last_full_soc_value = cur
         return True
 
     def needs_balancing(self, now_dt: Any) -> bool:
