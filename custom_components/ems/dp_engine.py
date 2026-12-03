@@ -654,6 +654,8 @@ def run_unified_dp(
                         reward = - buy_price * (net_chg + pv_deficit)
                         if slot_idx == 1:
                             reward += 1e-4 * chg
+                        elif config.preservation_floor_usable > 0.0:
+                            reward += 1e-5 * (n_slots - slot_idx) * chg
                         _update_n(nsi, reward, ACT_GRID_CHARGE, chg)
 
                 # === SELF_CONSUME ===
@@ -1056,6 +1058,8 @@ def run_unified_dp(
                         reward = - buy_price * (net_chg + pv_deficit)
                         if slot_idx == 1:
                             reward += 1e-4 * chg
+                        elif config.preservation_floor_usable > 0.0:
+                            reward += 1e-5 * (n_slots - slot_idx) * chg
                         _update(nsi, reward, ACT_GRID_CHARGE, chg)
                 else:
                     min_ci = 1 if (slot_idx == 1 or avail_cap < config.min_energy_to_discharge) else (max(1, int(round(config.min_energy_to_discharge / energy_step))) if config.min_energy_to_discharge > 0 else 1)
@@ -1067,6 +1071,8 @@ def run_unified_dp(
                         reward = - buy_price * (net_chg + pv_deficit)
                         if slot_idx == 1:
                             reward += 1e-4 * chg
+                        elif config.preservation_floor_usable > 0.0:
+                            reward += 1e-5 * (n_slots - slot_idx) * chg
                         _update(nsi, reward, ACT_GRID_CHARGE, chg)
 
             # === SELF_CONSUME: battery covers consumption deficit ===
@@ -1493,7 +1499,8 @@ def run_unified_dp(
         if act == ACT_GRID_CHARGE and amount > 0 and not slot.get("override"):
             pv_surplus = max(0.0, slot["pv_kwh"] - (slot.get("consumption_kwh", 0.0) + slot.get("ev_kwh", 0.0) + slot.get("planned_boiler_kwh", 0.0)))
             net_grid = amount - pv_surplus
-            if net_grid < 0.25 or soc_val >= 95.0:
+            is_balancing_to_full = config.preservation_floor_usable >= (usable_capacity * 0.98)
+            if net_grid < 0.25 or (soc_val >= 95.0 and not is_balancing_to_full):
                 if pv_surplus > 0.0:
                     amount = round(pv_surplus, 2)
                     act = ACT_PV_CHARGE

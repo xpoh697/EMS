@@ -2647,6 +2647,40 @@ class TestFixedTariffSupport(unittest.TestCase):
         self.assertTrue(st.needs_balancing(t0 + timedelta(days=15)))
 
 
+    def test_winter_preservation_balancing_reaches_100_without_95_cutoff(self):
+        """Balancing mode (preservation_floor_usable=usable_capacity) must charge consecutively to 100% without 95% cutoff."""
+        cfg = DPConfig(
+            battery_capacity=16.3,
+            battery_min_soc=12.0,
+            battery_min_soc_evening=50.0,
+            battery_min_soc_morning=50.0,
+            battery_max_charge_power=6.6,
+            battery_max_discharge_power=6.6,
+            min_sell_price=0.04,
+            min_discharge_price=0.60,
+            min_arbitrage_profit=0.70,
+            eta_charge=0.94,
+            eta_discharge=0.94,
+            preservation_floor_usable=16.3 * 0.88,
+        )
+        slots = [
+            {"date": "2026-12-03", "hour": h, "buy_price": 1.20, "sell_price": 0.15, "pv_kwh": 0.0, "consumption_kwh": 0.4, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0}
+            for h in range(10, 20)
+        ]
+        chg, dis, pvc, sc, pim, summary = run_unified_dp(
+            slots=slots,
+            current_usable=16.3 * (0.50 - 0.12),
+            usable_capacity=16.3 * 0.88,
+            cycle_cost=0.076,
+            terminal_value_per_kwh=1.276,
+            min_end_usable=0.0,
+            config=cfg,
+        )
+        self.assertGreaterEqual(summary["end_usable_kwh"], 16.3 * 0.88 - 0.15)
+        chg_hours = [c["hour"] for c in chg]
+        self.assertEqual(chg_hours[:2], [10, 11], f"Balancing charge should run consecutively from earliest slots, got {chg_hours}")
+
+
 if __name__ == "__main__":
     unittest.main()
 
