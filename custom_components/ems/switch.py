@@ -22,6 +22,7 @@ async def async_setup_entry(
     async_add_entities([
         EmsCheapDayPrechargeSwitch(entry.entry_id, entry.title, storage),
         EmsLimitExportMonthlyPvSwitch(entry.entry_id, entry.title, storage),
+        EmsWinterPreservationSwitch(entry.entry_id, entry.title, storage),
     ])
 
 
@@ -120,3 +121,49 @@ class EmsLimitExportMonthlyPvSwitch(SwitchEntity):
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off monthly PV export limit."""
         await self._async_set_state(False)
+
+
+class EmsWinterPreservationSwitch(SwitchEntity):
+    """Switch to enable/disable winter battery preservation & periodic balancing."""
+
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:snowflake-thermometer"
+
+    def __init__(self, entry_id: str, device_name: str, storage: Any) -> None:
+        """Initialize the winter preservation switch."""
+        self._entry_id = entry_id
+        self._device_name = device_name
+        self._storage = storage
+        self._attr_name = "Winter Preservation Mode"
+        self._attr_unique_id = f"{entry_id}_winter_preservation_mode"
+        self.entity_id = "switch.ems_winter_preservation_mode"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return device registry information."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._entry_id)},
+            name=self._device_name,
+            manufacturer="Energy Trader System",
+            model="EMS Controller",
+            sw_version=VERSION,
+        )
+
+    @property
+    def is_on(self) -> bool:
+        """Return True if winter preservation mode is enabled."""
+        return bool(getattr(self._storage, "winter_preservation_enabled", False))
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Turn on winter preservation mode."""
+        self._storage.winter_preservation_enabled = True
+        await self._storage.async_save()
+        self.async_write_ha_state()
+        self.hass.bus.async_fire("ems_schedule_updated")
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Turn off winter preservation mode."""
+        self._storage.winter_preservation_enabled = False
+        await self._storage.async_save()
+        self.async_write_ha_state()
+        self.hass.bus.async_fire("ems_schedule_updated")

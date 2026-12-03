@@ -35,6 +35,8 @@ async def async_setup_entry(
         EmsPrechargeMinSavingNumber(entry.entry_id, entry.title, storage),
         EmsPrechargeTargetSocNumber(entry.entry_id, entry.title, storage),
         EmsPriceStatsDaysNumber(entry.entry_id, entry.title, storage),
+        EmsStorageTargetSocNumber(entry.entry_id, entry.title, storage),
+        EmsBalancingIntervalDaysNumber(entry.entry_id, entry.title, storage),
     ])
 
 
@@ -591,3 +593,40 @@ class EmsPriceStatsDaysNumber(_EmsStorageNumber):
         self._attr_name = "Price Stats Days"
         self._attr_unique_id = f"{entry_id}_price_stats_days"
         self.entity_id = "number.ems_price_stats_days"
+
+
+class EmsStorageTargetSocNumber(_EmsStorageNumber):
+    """Minimum storage SOC (%) maintained during Winter Preservation Mode."""
+
+    _attr_native_min_value = 30.0
+    _attr_native_max_value = 80.0
+    _attr_native_step = 5.0
+    _attr_icon = "mdi:battery-heart-variant"
+    _attr_native_unit_of_measurement = "%"
+    _storage_field = "storage_target_soc"
+    _default_value = 50.0
+
+    def __init__(self, entry_id: str, device_name: str, storage: Any) -> None:
+        super().__init__(entry_id, device_name, storage)
+        self._attr_name = "Storage Target SOC"
+        self._attr_unique_id = f"{entry_id}_storage_target_soc"
+        self.entity_id = "number.ems_storage_target_soc"
+
+
+class EmsBalancingIntervalDaysNumber(_EmsStorageNumber):
+    """Interval (days) between 100% balancing charges in Winter Preservation Mode (0 = off)."""
+
+    _attr_native_min_value = 0.0
+    _attr_native_max_value = 60.0
+    _attr_native_step = 1.0
+    _attr_icon = "mdi:battery-sync"
+    _attr_native_unit_of_measurement = "d"
+    _storage_field = "balancing_interval_days"
+    _default_value = 14.0
+    _is_int = True
+
+    def __init__(self, entry_id: str, device_name: str, storage: Any) -> None:
+        super().__init__(entry_id, device_name, storage)
+        self._attr_name = "Balancing Interval"
+        self._attr_unique_id = f"{entry_id}_balancing_interval_days"
+        self.entity_id = "number.ems_balancing_interval_days"

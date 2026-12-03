@@ -2590,6 +2590,60 @@ class TestFixedTariffSupport(unittest.TestCase):
         self.assertEqual(res, {"2026-11-28": 0.75})
 
 
+    def test_winter_preservation_charges_to_storage_soc_on_flat_tariff(self):
+        """On flat tariff (buy=1.20, sell=0.15), preservation_floor_usable=50% charges from 20% to 50%."""
+        cfg = DPConfig(
+            battery_capacity=16.3,
+            battery_min_soc=12.0,
+            battery_min_soc_evening=50.0,
+            battery_min_soc_morning=50.0,
+            battery_max_charge_power=6.6,
+            battery_max_discharge_power=6.6,
+            min_sell_price=0.04,
+            min_discharge_price=0.60,
+            min_arbitrage_profit=0.70,
+            eta_charge=0.94,
+            eta_discharge=0.94,
+            preservation_floor_usable=16.3 * (0.50 - 0.12),
+        )
+        slots = [
+            {"date": "2026-12-03", "hour": h, "buy_price": 1.20, "sell_price": 0.15, "pv_kwh": 0.0, "consumption_kwh": 0.5, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0}
+            for h in range(24)
+        ]
+        chg, dis, pvc, sc, pim, summary = run_unified_dp(
+            slots=slots,
+            current_usable=16.3 * (0.20 - 0.12),
+            usable_capacity=16.3 * 0.88,
+            cycle_cost=0.076,
+            terminal_value_per_kwh=1.276,
+            min_end_usable=0.0,
+            config=cfg,
+        )
+        self.assertGreater(summary["planned_grid_charge_kwh"], 4.0)
+        self.assertGreaterEqual(summary["end_usable_kwh"], 16.3 * (0.50 - 0.12) - 0.15)
+        self.assertEqual(dis, [])
+
+    def test_winter_preservation_balancing_timer_and_reset(self):
+        """EmsScheduleStorage tracks last_full_soc_ts and triggers balancing after interval expires."""
+        import sys
+        import types
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import MagicMock, patch
+        ha_helpers = types.ModuleType("homeassistant.helpers")
+        ha_storage = types.ModuleType("homeassistant.helpers.storage")
+        ha_storage.Store = MagicMock()
+        with patch.dict(sys.modules, {"homeassistant.helpers": ha_helpers, "homeassistant.helpers.storage": ha_storage}):
+            from custom_components.ems.storage import EmsScheduleStorage
+
+        st = EmsScheduleStorage(MagicMock(), "test_entry")
+        st.balancing_interval_days = 14
+        t0 = datetime(2026, 12, 1, 3, 0, tzinfo=timezone.utc)
+        self.assertTrue(st.needs_balancing(t0))
+        self.assertTrue(st.update_last_full_soc(99.2, t0))
+        self.assertFalse(st.needs_balancing(t0 + timedelta(days=5)))
+        self.assertTrue(st.needs_balancing(t0 + timedelta(days=15)))
+
+
 if __name__ == "__main__":
     unittest.main()
 

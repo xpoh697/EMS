@@ -48,6 +48,7 @@ class DPConfig:
     precharge_target_usable: float = 0.0
     precharge_max_buy_cost: float = 0.0
     prior_grid_charge_buy_price: float | None = None
+    preservation_floor_usable: float = 0.0
 
     def get_min_soc(self, hour: int, date: str | None = None) -> float:
         """Get the hourly minimum battery SOC based on the 12:00 reference point.
@@ -174,6 +175,11 @@ def _compute_arbitrage_gc_cap(
     chronological lookahead so expensive hours (e.g. 13:00/14:00/21:00) cannot
     bypass cheaper upcoming night hours when filling future home demand.
     """
+    pres_cap = (
+        max(0.0, config.preservation_floor_usable - usable_energy)
+        if config.preservation_floor_usable > 0.0 and usable_energy < config.preservation_floor_usable
+        else 0.0
+    )
     if config.min_arbitrage_profit <= 0.0 or buy_price <= 0.0:
         return max_gc
 
@@ -270,9 +276,9 @@ def _compute_arbitrage_gc_cap(
                 needed_day_deficit = max(
                     0.0, sum_day_home_def + reserve_needed - sum_pv_ahead - usable_energy
                 )
-                allowed_capacity = max(pre_solar_needed, needed_day_deficit, precharge_cap)
+                allowed_capacity = max(pre_solar_needed, needed_day_deficit, precharge_cap, pres_cap)
             else:
-                allowed_capacity = max(0.0, pre_solar_needed, precharge_cap)
+                allowed_capacity = max(0.0, pre_solar_needed, precharge_cap, pres_cap)
             return min(max_gc, allowed_capacity)
         return max_gc
 
@@ -334,6 +340,8 @@ def _compute_arbitrage_gc_cap(
             net_needed = max(net_needed, home_saving_cap)
         if precharge_cap > 0.0:
             net_needed = max(net_needed, precharge_cap)
+        if pres_cap > 0.0:
+            net_needed = max(net_needed, pres_cap)
         return min(max_gc, net_needed)
 
     # Daytime solar window check: hours 7-17 with solar generation ahead
@@ -430,6 +438,8 @@ def run_unified_dp(
         if "planned_boiler_kwh" in first_slot:
             first_slot["planned_boiler_kwh"] = first_slot["planned_boiler_kwh"] * remaining_hour_fraction
 
+    if config.preservation_floor_usable > 0.0:
+        min_end_usable = max(min_end_usable, min(usable_capacity, config.preservation_floor_usable))
     energy_step = 0.1
     max_energy_idx = max(0, int(round(usable_capacity / energy_step)))
     initial_idx = min(max_energy_idx, max(0, int(round(current_usable / energy_step))))

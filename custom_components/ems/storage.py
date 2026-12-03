@@ -39,6 +39,10 @@ class EmsScheduleStorage:
         self.max_daily_discharge_kwh: float = 0.0
         self.cheap_day_precharge_enabled: bool = False
         self.limit_export_to_monthly_pv: bool = False
+        self.winter_preservation_enabled: bool = False
+        self.storage_target_soc: float = 50.0
+        self.balancing_interval_days: int = 14
+        self.last_full_soc_ts: str | None = None
         self.precharge_min_saving: float = 0.25
         self.precharge_target_soc: float = 95.0
         self.price_stats_days: int = 28
@@ -127,6 +131,10 @@ class EmsScheduleStorage:
             self.last_grid_charge_price = None
             self.last_grid_charge_ts = None
             self.last_grid_charge_soc = None
+            self.winter_preservation_enabled = False
+            self.storage_target_soc = 50.0
+            self.balancing_interval_days = 14
+            self.last_full_soc_ts = None
         else:
             self._overrides = data.get("overrides", {})
             self._boiler_overrides = data.get("boiler_overrides", {})
@@ -204,6 +212,15 @@ class EmsScheduleStorage:
                 self.last_grid_charge_soc = float(raw_lgc_soc) if raw_lgc_soc is not None else None
             except (ValueError, TypeError):
                 self.last_grid_charge_soc = None
+            self.winter_preservation_enabled = bool(data.get("winter_preservation_enabled", False))
+            try:
+                self.storage_target_soc = float(data.get("storage_target_soc", 50.0))
+                self.balancing_interval_days = int(data.get("balancing_interval_days", 14))
+            except (ValueError, TypeError):
+                self.storage_target_soc = 50.0
+                self.balancing_interval_days = 14
+            raw_lfs = data.get("last_full_soc_ts")
+            self.last_full_soc_ts = str(raw_lfs) if raw_lfs else None
         _LOGGER.debug(
             "EMS Schedule Storage loaded: %d dates with overrides for entry %s",
             len(self._overrides),
@@ -237,7 +254,40 @@ class EmsScheduleStorage:
             "last_grid_charge_price": self.last_grid_charge_price,
             "last_grid_charge_ts": self.last_grid_charge_ts,
             "last_grid_charge_soc": self.last_grid_charge_soc,
+            "winter_preservation_enabled": self.winter_preservation_enabled,
+            "storage_target_soc": self.storage_target_soc,
+            "balancing_interval_days": self.balancing_interval_days,
+            "last_full_soc_ts": self.last_full_soc_ts,
         })
+
+    def update_last_full_soc(self, current_soc: float, now_dt: Any) -> bool:
+        """Record timestamp when battery reaches >= 99% SOC (throttled to 1h)."""
+        if float(current_soc) < 99.0:
+            return False
+        if self.last_full_soc_ts:
+            try:
+                from datetime import datetime
+                prev_dt = datetime.fromisoformat(self.last_full_soc_ts)
+                if (now_dt - prev_dt).total_seconds() < 3600:
+                    return False
+            except (ValueError, TypeError):
+                pass
+        self.last_full_soc_ts = now_dt.isoformat()
+        return True
+
+    def needs_balancing(self, now_dt: Any) -> bool:
+        """Return True if battery has not reached >= 99% within balancing_interval_days."""
+        days = int(getattr(self, "balancing_interval_days", 14))
+        if days <= 0:
+            return False
+        if not self.last_full_soc_ts:
+            return True
+        try:
+            from datetime import datetime
+            prev_dt = datetime.fromisoformat(self.last_full_soc_ts)
+            return (now_dt - prev_dt).total_seconds() >= (days * 86400)
+        except (ValueError, TypeError):
+            return True
 
     def update_grid_charge_price(
         self,
