@@ -161,13 +161,55 @@ def _grid_charge_tie_breaker(
     n_slots: int,
     chg: float,
     config: DPConfig,
+    slot_hour: int = 0,
+    is_balancing_night_pref: bool = False,
 ) -> float:
-    """Prefer current slot (slot_idx=1) strictly over later slots."""
+    """Prefer night slots (00:00-05:59) for balancing, else current slot strictly over later slots."""
+    if is_balancing_night_pref and 0 <= slot_hour < 6:
+        return (2e-4 + 1e-6 * max(0, n_slots - slot_idx)) * chg
     if slot_idx == 1:
         return 1e-4 * chg
     if config.preservation_floor_usable > 0.0:
         return 1e-6 * max(0, n_slots - slot_idx) * chg
     return 0.0
+
+
+def _self_consume_allowed_cap(
+    usable_energy: float,
+    needed_dc: float,
+    usable_capacity: float,
+    buy_price: float,
+    scaled_slots: list[dict],
+    slot_idx: int,
+    cycle_cost: float,
+    config: DPConfig,
+    energy_step: float,
+) -> tuple[bool, float, int]:
+    """Return (allowed, max_sc, min_pres_idx) for SELF_CONSUME, allowing excess above preservation floor."""
+    sc_blocked = False
+    if config.prior_grid_charge_buy_price is not None:
+        eta_c = config.eta_charge if config.eta_charge > 0.0 else 1.0
+        eta_d = config.eta_discharge if config.eta_discharge > 0.0 else 1.0
+        future_min_buy = min((s.get("buy_price", 0.0) for s in scaled_slots[slot_idx:]), default=None)
+        base_buy = (
+            min(float(config.prior_grid_charge_buy_price), float(future_min_buy))
+            if future_min_buy is not None
+            else float(config.prior_grid_charge_buy_price)
+        )
+        stored_cost = (base_buy / (eta_c * eta_d)) + cycle_cost
+        if buy_price <= stored_cost:
+            sc_blocked = True
+
+    max_sc = min(usable_energy, needed_dc)
+    if sc_blocked:
+        if config.preservation_floor_usable > 0.0:
+            floor_usable = min(usable_capacity, config.preservation_floor_usable)
+            excess_above_floor = usable_energy - floor_usable
+            if excess_above_floor >= energy_step - 1e-6:
+                min_pres_idx = max(0, int(round(floor_usable / energy_step)))
+                return True, min(max_sc, excess_above_floor), min_pres_idx
+        return False, 0.0, 0
+    return True, max_sc, 0
 
 
 def _compute_arbitrage_gc_cap(
@@ -455,6 +497,8 @@ def run_unified_dp(
     if config.preservation_floor_usable > 0.0:
         min_end_usable = max(min_end_usable, min(usable_capacity, config.preservation_floor_usable))
     energy_step = 0.1
+    has_night_slot = any(0 <= int(s.get("hour", 0)) < 6 for s in scaled_slots)
+    is_balancing_night_pref = has_night_slot and (config.preservation_floor_usable >= (usable_capacity * 0.98))
     max_energy_idx = max(0, int(round(usable_capacity / energy_step)))
     initial_idx = min(max_energy_idx, max(0, int(round(current_usable / energy_step))))
     neg_inf = float("-inf")
@@ -666,35 +710,26 @@ def run_unified_dp(
                         grid_part = max(0.0, chg - pv_surplus)
                         net_chg = grid_part / config.eta_charge if config.eta_charge > 0.0 else grid_part
                         reward = - buy_price * (net_chg + pv_deficit)
-                        reward += _grid_charge_tie_breaker(slot_idx, n_slots, chg, config)
+                        reward += _grid_charge_tie_breaker(slot_idx, n_slots, chg, config, int(slot.get("hour", 0)), is_balancing_night_pref)
                         _update_n(nsi, reward, ACT_GRID_CHARGE, chg)
 
                 # === SELF_CONSUME ===
-                _sc_allowed = True
-                if config.prior_grid_charge_buy_price is not None:
-                    _eta_c = config.eta_charge if config.eta_charge > 0.0 else 1.0
-                    _eta_d = config.eta_discharge if config.eta_discharge > 0.0 else 1.0
-                    _future_min_buy = min((s.get("buy_price", 0.0) for s in scaled_slots[slot_idx:]), default=None)
-                    _base_buy = (
-                        min(float(config.prior_grid_charge_buy_price), float(_future_min_buy))
-                        if _future_min_buy is not None
-                        else float(config.prior_grid_charge_buy_price)
-                    )
-                    _stored_cost = (_base_buy / (_eta_c * _eta_d)) + cycle_cost
-                    if buy_price <= _stored_cost:
-                        _sc_allowed = False
-                if _sc_allowed and pv_deficit > 0.001 and usable_energy >= energy_step:
+                if pv_deficit > 0.001 and usable_energy >= energy_step:
                     needed_dc = pv_deficit / config.eta_discharge if config.eta_discharge > 0.0 else pv_deficit
-                    max_sc = min(usable_energy, needed_dc)
-                    max_sci = max(1, int(round(max_sc / energy_step)))
-                    for sci in range(1, max_sci + 1):
-                        sc = sci * energy_step
-                        nsi = min(max_energy_idx, max(0, int(round((usable_energy - sc) / energy_step))))
-                        if nsi < min_slot_idx:
-                            continue
-                        ac_sc = sc * config.eta_discharge
-                        remaining_deficit = max(0.0, pv_deficit - ac_sc)
-                        _update_n(nsi, -buy_price * remaining_deficit, ACT_SELF_CONSUME, sc)
+                    _sc_allowed, max_sc, _min_pres_idx = _self_consume_allowed_cap(
+                        usable_energy, needed_dc, usable_capacity, buy_price,
+                        scaled_slots, slot_idx, cycle_cost, config, energy_step,
+                    )
+                    if _sc_allowed and max_sc >= energy_step - 1e-6:
+                        max_sci = max(1, int(round(max_sc / energy_step)))
+                        for sci in range(1, max_sci + 1):
+                            sc = sci * energy_step
+                            nsi = min(max_energy_idx, max(0, int(round((usable_energy - sc) / energy_step))))
+                            if nsi < max(min_slot_idx, _min_pres_idx):
+                                continue
+                            ac_sc = sc * config.eta_discharge
+                            remaining_deficit = max(0.0, pv_deficit - ac_sc)
+                            _update_n(nsi, -buy_price * remaining_deficit, ACT_SELF_CONSUME, sc)
 
                 # === PAID_IMPORT ===
                 if buy_price < 0 and consumption_kwh >= energy_step:
@@ -1067,7 +1102,7 @@ def run_unified_dp(
                         grid_part = max(0.0, chg - pv_surplus)
                         net_chg = grid_part / config.eta_charge if config.eta_charge > 0.0 else grid_part
                         reward = - buy_price * (net_chg + pv_deficit)
-                        reward += _grid_charge_tie_breaker(slot_idx, n_slots, chg, config)
+                        reward += _grid_charge_tie_breaker(slot_idx, n_slots, chg, config, int(slot.get("hour", 0)), is_balancing_night_pref)
                         _update(nsi, reward, ACT_GRID_CHARGE, chg)
                 else:
                     min_ci = 1 if (slot_idx == 1 or avail_cap < config.min_energy_to_discharge) else (max(1, int(round(config.min_energy_to_discharge / energy_step))) if config.min_energy_to_discharge > 0 else 1)
@@ -1077,28 +1112,22 @@ def run_unified_dp(
                         grid_part = max(0.0, chg - pv_surplus)
                         net_chg = grid_part / config.eta_charge if config.eta_charge > 0.0 else grid_part
                         reward = - buy_price * (net_chg + pv_deficit)
-                        reward += _grid_charge_tie_breaker(slot_idx, n_slots, chg, config)
+                        reward += _grid_charge_tie_breaker(slot_idx, n_slots, chg, config, int(slot.get("hour", 0)), is_balancing_night_pref)
                         _update(nsi, reward, ACT_GRID_CHARGE, chg)
 
             # === SELF_CONSUME: battery covers consumption deficit ===
-            _sc_allowed_2 = True
-            if not override and config.prior_grid_charge_buy_price is not None:
-                _eta_c = config.eta_charge if config.eta_charge > 0.0 else 1.0
-                _eta_d = config.eta_discharge if config.eta_discharge > 0.0 else 1.0
-                _future_min_buy = min((s.get("buy_price", 0.0) for s in scaled_slots[slot_idx:]), default=None)
-                _base_buy = (
-                    min(float(config.prior_grid_charge_buy_price), float(_future_min_buy))
-                    if _future_min_buy is not None
-                    else float(config.prior_grid_charge_buy_price)
-                )
-                _stored_cost = (_base_buy / (_eta_c * _eta_d)) + cycle_cost
-                if buy_price <= _stored_cost:
-                    _sc_allowed_2 = False
-            if _sc_allowed_2 and (not override_action or (mode_config and mode_config.discharge_to_house)) and pv_deficit > 0.001 and usable_energy >= energy_step and (target_nsi is None or target_nsi < state_idx):
+            if (not override_action or (mode_config and mode_config.discharge_to_house)) and pv_deficit > 0.001 and usable_energy >= energy_step and (target_nsi is None or target_nsi < state_idx):
                 needed_dc = pv_deficit / config.eta_discharge if config.eta_discharge > 0.0 else pv_deficit
-                max_sc = min(usable_energy, needed_dc)
-                
-                if target_nsi is not None:
+                if override:
+                    _sc_allowed_2, max_sc, _min_pres_idx_2 = True, min(usable_energy, needed_dc), 0
+                else:
+                    _sc_allowed_2, max_sc, _min_pres_idx_2 = _self_consume_allowed_cap(
+                        usable_energy, needed_dc, usable_capacity, buy_price,
+                        scaled_slots, slot_idx, cycle_cost, config, energy_step,
+                    )
+                if not _sc_allowed_2 or max_sc < energy_step - 1e-6:
+                    pass
+                elif target_nsi is not None:
                     max_possible_sc_steps = max(1, int(round(max_sc / energy_step)))
                     desired_sc_steps = min(state_idx - target_nsi, max_possible_sc_steps)
                     if desired_sc_steps >= 1:
@@ -1116,15 +1145,16 @@ def run_unified_dp(
                     remaining_deficit = max(0.0, pv_deficit - ac_sc)
                     _update(nsi, -buy_price * remaining_deficit, ACT_SELF_CONSUME, sc)
                 else:
-                    max_sci = max(1, int(round(max_sc / energy_step)))
-                    for sci in range(1, max_sci + 1):
-                        sc = sci * energy_step
-                        nsi = min(max_energy_idx, max(0, int(round((usable_energy - sc) / energy_step))))
-                        if not override and nsi < min_slot_idx:
-                            continue
-                        ac_sc = sc * config.eta_discharge
-                        remaining_deficit = max(0.0, pv_deficit - ac_sc)
-                        _update(nsi, -buy_price * remaining_deficit, ACT_SELF_CONSUME, sc)
+                    if max_sc >= energy_step - 1e-6:
+                        max_sci = max(1, int(round(max_sc / energy_step)))
+                        for sci in range(1, max_sci + 1):
+                            sc = sci * energy_step
+                            nsi = min(max_energy_idx, max(0, int(round((usable_energy - sc) / energy_step))))
+                            if not override and nsi < max(min_slot_idx, _min_pres_idx_2):
+                                continue
+                            ac_sc = sc * config.eta_discharge
+                            remaining_deficit = max(0.0, pv_deficit - ac_sc)
+                            _update(nsi, -buy_price * remaining_deficit, ACT_SELF_CONSUME, sc)
 
             # === PAID_IMPORT: home from grid, PV curtailed, battery untouched ===
             if not override_action and buy_price < 0 and consumption_kwh >= energy_step:

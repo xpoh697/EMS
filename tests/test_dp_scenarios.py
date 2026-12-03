@@ -2698,7 +2698,7 @@ class TestFixedTariffSupport(unittest.TestCase):
             preservation_floor_usable=16.6 * 0.88,
         )
         slots = [
-            {"date": "2026-12-03" if i < 13 else "2026-12-04", "hour": (11 + i) % 24, "buy_price": 1.20, "sell_price": 0.15, "pv_kwh": 0.05, "consumption_kwh": 0.4, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0}
+            {"date": "2026-12-03" if i < 24 else "2026-12-04", "hour": i % 24, "buy_price": 1.20, "sell_price": 0.15, "pv_kwh": 0.05 if 9 <= (i % 24) <= 15 else 0.0, "consumption_kwh": 0.4, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0}
             for i in range(37)
         ]
         chg, dis, pvc, sc, pim, summary = run_unified_dp(
@@ -2711,7 +2711,74 @@ class TestFixedTariffSupport(unittest.TestCase):
             config=cfg,
         )
         chg_hours = [c["hour"] for c in chg]
-        self.assertEqual(chg_hours[:3], [11, 12, 13], f"Expected immediate charge at [11, 12, 13], got {chg_hours}")
+        self.assertEqual(chg_hours[:3], [0, 1, 2], f"Expected immediate charge at [0, 1, 2], got {chg_hours}")
+
+
+    def test_winter_preservation_discharges_excess_above_floor_after_balancing(self):
+        """After balancing (SOC=100%, prior_gc=1.20), excess above storage_target_soc (50%) must discharge via SELF_CONSUME and hold 50%."""
+        cfg = DPConfig(
+            battery_capacity=16.6,
+            battery_min_soc=12.0,
+            battery_min_soc_evening=17.0,
+            battery_min_soc_morning=12.0,
+            battery_max_charge_power=6.5,
+            battery_max_discharge_power=6.498,
+            min_sell_price=0.10,
+            min_discharge_price=0.60,
+            min_arbitrage_profit=1.00,
+            eta_charge=0.93,
+            eta_discharge=0.93,
+            prior_grid_charge_buy_price=1.20,
+            preservation_floor_usable=16.6 * (0.50 - 0.12),
+        )
+        slots = [
+            {"date": "2026-12-03", "hour": h, "buy_price": 1.20, "sell_price": 0.15, "pv_kwh": 0.0, "consumption_kwh": 1.0, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0}
+            for h in range(8, 22)
+        ]
+        chg, dis, pvc, sc, pim, summary = run_unified_dp(
+            slots=slots,
+            current_usable=16.6 * 0.88,
+            usable_capacity=16.6 * 0.88,
+            cycle_cost=0.076,
+            terminal_value_per_kwh=1.276,
+            min_end_usable=0.0,
+            config=cfg,
+        )
+        self.assertGreater(len(sc), 0, "Expected SELF_CONSUME to discharge excess above 50% floor")
+        self.assertAlmostEqual(summary["end_usable_kwh"], 16.6 * (0.50 - 0.12), delta=0.25)
+
+    def test_winter_preservation_balancing_prefers_night_slots(self):
+        """During daytime (15:00) on flat tariff, balancing to 100% must schedule in night hours (00:00-05:59)."""
+        cfg = DPConfig(
+            battery_capacity=16.6,
+            battery_min_soc=12.0,
+            battery_min_soc_evening=17.0,
+            battery_min_soc_morning=12.0,
+            battery_max_charge_power=6.5,
+            battery_max_discharge_power=6.498,
+            min_sell_price=0.10,
+            min_discharge_price=0.60,
+            min_arbitrage_profit=1.00,
+            eta_charge=0.93,
+            eta_discharge=0.93,
+            preservation_floor_usable=16.6 * 0.88,
+        )
+        slots = [
+            {"date": "2026-12-03" if i < 9 else "2026-12-04", "hour": (15 + i) % 24, "buy_price": 1.20, "sell_price": 0.15, "pv_kwh": 0.0, "consumption_kwh": 0.4, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0}
+            for i in range(24)
+        ]
+        chg, dis, pvc, sc, pim, summary = run_unified_dp(
+            slots=slots,
+            current_usable=16.6 * (0.50 - 0.12),
+            usable_capacity=16.6 * 0.88,
+            cycle_cost=0.076,
+            terminal_value_per_kwh=1.276,
+            min_end_usable=0.0,
+            config=cfg,
+        )
+        chg_hours = [c["hour"] for c in chg]
+        self.assertTrue(all(0 <= h < 6 for h in chg_hours), f"Expected balancing charge in night hours 00-05, got {chg_hours}")
+        self.assertEqual(chg_hours[:2], [0, 1], f"Expected balancing charge to start at 00:00, got {chg_hours}")
 
 
 if __name__ == "__main__":
