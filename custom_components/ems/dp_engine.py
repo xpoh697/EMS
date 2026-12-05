@@ -185,18 +185,22 @@ def _self_consume_allowed_cap(
     cycle_cost: float,
     config: DPConfig,
     energy_step: float,
+    planned_gc_buys: dict[int, float] | None = None,
 ) -> tuple[bool, float, int]:
     """Return (allowed, max_sc, min_pres_idx) for SELF_CONSUME, allowing excess above preservation floor."""
     sc_blocked = False
+    gc_candidates: list[float] = []
     if config.prior_grid_charge_buy_price is not None:
+        gc_candidates.append(float(config.prior_grid_charge_buy_price))
+    if planned_gc_buys:
+        gc_candidates.extend(float(b) for g, b in planned_gc_buys.items() if g < slot_idx)
+
+    if gc_candidates:
         eta_c = config.eta_charge if config.eta_charge > 0.0 else 1.0
         eta_d = config.eta_discharge if config.eta_discharge > 0.0 else 1.0
+        gc_buy = min(gc_candidates)
         future_min_buy = min((s.get("buy_price", 0.0) for s in scaled_slots[slot_idx:]), default=None)
-        base_buy = (
-            min(float(config.prior_grid_charge_buy_price), float(future_min_buy))
-            if future_min_buy is not None
-            else float(config.prior_grid_charge_buy_price)
-        )
+        base_buy = min(gc_buy, float(future_min_buy)) if future_min_buy is not None else gc_buy
         stored_cost = (base_buy / (eta_c * eta_d)) + cycle_cost
         if buy_price <= stored_cost:
             sc_blocked = True
@@ -436,6 +440,7 @@ def run_unified_dp(
     remaining_hour_fraction: float = 1.0,
     _is_second_pass: bool = False,
     _arb_pass_done: bool = False,
+    _planned_gc_buys: dict[int, float] | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -1125,6 +1130,7 @@ def run_unified_dp(
                     _sc_allowed_2, max_sc, _min_pres_idx_2 = _self_consume_allowed_cap(
                         usable_energy, needed_dc, usable_capacity, buy_price,
                         scaled_slots, slot_idx, cycle_cost, config, energy_step,
+                        planned_gc_buys=_planned_gc_buys,
                     )
                 if not _sc_allowed_2 or max_sc < energy_step - 1e-6:
                     pass
@@ -1218,14 +1224,31 @@ def run_unified_dp(
 
     # Prevent hidden low-margin arbitrage: block ACT_DIS when followed by a future GRID_CHARGE
     # whose replacement cost leaves net spread < config.min_arbitrage_profit.
-    if config.min_arbitrage_profit > 0.0 and not _arb_pass_done:
+    if not _arb_pass_done:
         gc_indices = [
             i for i in range(n_slots)
             if types_by_slot[i] == ACT_GRID_CHARGE
             and amounts_by_slot[i] > 0.0
         ]
-        if gc_indices or config.prior_grid_charge_buy_price is not None:
-            eta_c = config.eta_charge if config.eta_charge > 0.0 else 1.0
+        planned_gc_map = {g: float(scaled_slots[g].get("buy_price", 0.0)) for g in gc_indices}
+        eta_c = config.eta_charge if config.eta_charge > 0.0 else 1.0
+        eta_d = config.eta_discharge if config.eta_discharge > 0.0 else 1.0
+
+        has_unprofitable_sc = False
+        if planned_gc_map:
+            for i in range(n_slots):
+                if types_by_slot[i] == ACT_SELF_CONSUME and not scaled_slots[i].get("override"):
+                    earlier_gc = [b for g, b in planned_gc_map.items() if g < i]
+                    if earlier_gc:
+                        gc_b = min(earlier_gc)
+                        f_min = min((s.get("buy_price", 0.0) for s in scaled_slots[i:]), default=None)
+                        base_b = min(gc_b, float(f_min)) if f_min is not None else gc_b
+                        s_cost = (base_b / (eta_c * eta_d)) + cycle_cost
+                        if float(scaled_slots[i].get("buy_price", 0.0)) <= s_cost:
+                            has_unprofitable_sc = True
+                            break
+
+        if (config.min_arbitrage_profit > 0.0 and (gc_indices or config.prior_grid_charge_buy_price is not None)) or has_unprofitable_sc:
 
             def _low_spread_before_gc(d_idx: int) -> bool:
                 gc_buys = [
@@ -1249,7 +1272,14 @@ def run_unified_dp(
                 and _low_spread_before_gc(i)
                 for i in range(n_slots)
             )
-            if has_blocked_dis:
+            if (config.min_arbitrage_profit > 0.0 and has_blocked_dis) or has_unprofitable_sc:
+                if not (config.min_arbitrage_profit > 0.0 and has_blocked_dis):
+                    return run_unified_dp(
+                        slots, current_usable, usable_capacity, cycle_cost,
+                        terminal_value_per_kwh, min_end_usable, config,
+                        remaining_hour_fraction, _is_second_pass=_is_second_pass,
+                        _arb_pass_done=True, _planned_gc_buys=planned_gc_map if planned_gc_map else None,
+                    )
                 new_slots = [dict(s) for s in slots]
                 blocked_count = 0
                 # If no GRID_CHARGE is planned in this horizon (blocked solely by prior_grid_charge_buy_price),
@@ -1296,6 +1326,7 @@ def run_unified_dp(
                     remaining_hour_fraction,
                     _is_second_pass=_is_second_pass,
                     _arb_pass_done=True,
+                    _planned_gc_buys=planned_gc_map if planned_gc_map else None,
                 )
 
     # Enforce daily battery discharge limit and monthly PV export limit via two-stage allocation
@@ -1416,6 +1447,7 @@ def run_unified_dp(
                 remaining_hour_fraction,
                 _is_second_pass=True,
                 _arb_pass_done=_arb_pass_done,
+                _planned_gc_buys=_planned_gc_buys,
             )
 
     # --- DEBUG: log full DP trajectory after backtracking ---
