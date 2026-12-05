@@ -40,6 +40,9 @@
           "vacation_mode_entity": "Vacation Mode Entity (input_boolean/switch)",
           "grid_sensor": "Grid status sensor (binary_sensor)",
           "load_profile_mode": "Load profile mode (DP forecast)"
+        },
+        "data_description": {
+          "statistics_days": "14-21 days is sufficient for P50 / P85 profiles. When using the Mean (legacy weekday average) profile, significantly increase this value (e.g. 35-49 days) so multiple samples of each weekday are included."
         }
       },
       "pv_forecast": {
