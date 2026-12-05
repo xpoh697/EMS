@@ -38,7 +38,8 @@
           "fallback_consumption": "Fallback consumption per hour (kWh)",
           "debug": "Enable debug logging",
           "vacation_mode_entity": "Vacation Mode Entity (input_boolean/switch)",
-          "grid_sensor": "Grid status sensor (binary_sensor)"
+          "grid_sensor": "Grid status sensor (binary_sensor)",
+          "load_profile_mode": "Load profile mode (DP forecast)"
         }
       },
       "pv_forecast": {
@@ -126,6 +127,14 @@
           "water_flow_sensor": "Instantaneous water flow rate sensor (L/min, optional)",
           "people_home_sensor": "Occupancy Sensor (Number of people/Presence)",
           "boiler_warm_diff": "Warm Boiler Override Temperature Difference (°C)"
+        }
+      },
+      "weather": {
+        "title": "Weather & Temperature",
+        "description": "Configure outdoor temperature sensor and weather forecast entity for relative load scaling.",
+        "data": {
+          "outside_temp_entity": "Outdoor temperature sensor (optional)",
+          "weather_entity": "Weather forecast entity (optional, for tomorrow temperature)"
         }
       }
     },

@@ -40,6 +40,7 @@ class EmsScheduleStorage:
         self.cheap_day_precharge_enabled: bool = False
         self.limit_export_to_monthly_pv: bool = False
         self.winter_preservation_enabled: bool = False
+        self.end_horizon_reserve_enabled: bool = True
         self.storage_target_soc: float = 50.0
         self.balancing_interval_days: int = 14
         self.last_full_soc_ts: str | None = None
@@ -133,6 +134,7 @@ class EmsScheduleStorage:
             self.last_grid_charge_ts = None
             self.last_grid_charge_soc = None
             self.winter_preservation_enabled = False
+            self.end_horizon_reserve_enabled = True
             self.storage_target_soc = 50.0
             self.balancing_interval_days = 14
             self.last_full_soc_ts = None
@@ -215,6 +217,7 @@ class EmsScheduleStorage:
             except (ValueError, TypeError):
                 self.last_grid_charge_soc = None
             self.winter_preservation_enabled = bool(data.get("winter_preservation_enabled", False))
+            self.end_horizon_reserve_enabled = bool(data.get("end_horizon_reserve_enabled", True))
             try:
                 self.storage_target_soc = float(data.get("storage_target_soc", 50.0))
                 self.balancing_interval_days = int(data.get("balancing_interval_days", 14))
@@ -262,6 +265,7 @@ class EmsScheduleStorage:
             "last_grid_charge_ts": self.last_grid_charge_ts,
             "last_grid_charge_soc": self.last_grid_charge_soc,
             "winter_preservation_enabled": self.winter_preservation_enabled,
+            "end_horizon_reserve_enabled": self.end_horizon_reserve_enabled,
             "storage_target_soc": self.storage_target_soc,
             "balancing_interval_days": self.balancing_interval_days,
             "last_full_soc_ts": self.last_full_soc_ts,
@@ -434,7 +438,9 @@ class EmsScheduleStorage:
         medians = [statistics.median(vals) for vals in by_wd.values() if vals]
         if not medians:
             return None
-        return round(min(medians), 4)
+        base_expected = min(medians)
+        trend_factor = self.get_weekly_price_trend_factor(stats_days=stats_days, ref_date_str=ref_date_str)
+        return round(base_expected * trend_factor, 4)
 
     def get_weekday_price_stats(
         self,
@@ -464,11 +470,71 @@ class EmsScheduleStorage:
             for wd in range(7)
         }
         counts = {wd_names[wd]: len(by_wd[wd]) for wd in range(7)}
+        trend_factor = self.get_weekly_price_trend_factor(stats_days=stats_days, ref_date_str=ref_date_str)
         return {
             "weekday_medians": medians,
             "weekday_sample_counts": counts,
             "recorded_dates_count": len(self.price_history_by_date),
+            "trend_factor": trend_factor,
         }
+
+    def get_weekly_price_trend_factor(
+        self,
+        stats_days: int = 28,
+        ref_date_str: str | None = None,
+        recent_days: int = 4,
+    ) -> float:
+        """Compute normalized recent price trend vs 28d per-weekday medians.
+
+        Considers the last `recent_days` known dates up to `ref_date + 1` (including
+        today and confirmed tomorrow if already recorded), computes
+        `min_buy_d / median_28d(weekday_d)` and takes the median ratio.
+        Returns 1.0 if fewer than 3 recent valid days exist or change is < 5%.
+        """
+        if not self.price_history_by_date:
+            return 1.0
+        try:
+            ref_date = date.fromisoformat(ref_date_str) if ref_date_str else dt_util.now().date()
+        except ValueError:
+            ref_date = dt_util.now().date()
+
+        cutoff = (ref_date - timedelta(days=max(1, int(stats_days)))).isoformat()
+        fresh_cutoff = (ref_date - timedelta(days=7)).isoformat()
+        ref_iso = ref_date.isoformat()
+        max_iso = (ref_date + timedelta(days=1)).isoformat()
+
+        by_wd: dict[int, list[float]] = {wd: [] for wd in range(7)}
+        recent_entries: list[tuple[str, int, float]] = []
+        for d_str, entry in self.price_history_by_date.items():
+            if not isinstance(entry, dict) or d_str < cutoff or d_str > max_iso:
+                continue
+            wd = entry.get("weekday")
+            val = entry.get("min_buy")
+            if wd in by_wd and isinstance(val, (int, float)):
+                fval = float(val)
+                if d_str < ref_iso:
+                    by_wd[wd].append(fval)
+                if d_str >= fresh_cutoff and fval >= 0.0:
+                    recent_entries.append((d_str, wd, fval))
+
+        recent_entries.sort(key=lambda x: x[0])
+        ratios: list[float] = []
+        for _d_str, wd, fval in recent_entries[-max(1, int(recent_days)):]:
+            wd_vals = by_wd.get(wd, [])
+            if len(wd_vals) < 2:
+                continue
+            med = float(statistics.median(wd_vals))
+            if med <= 0.05:
+                continue
+            ratios.append(fval / med)
+
+        if len(ratios) < 3:
+            return 1.0
+
+        raw_factor = float(statistics.median(ratios))
+        if abs(raw_factor - 1.0) < 0.05:
+            return 1.0
+        return round(max(0.75, min(1.80, raw_factor)), 4)
 
     def get_overrides(self) -> dict[str, dict[str, str]]:
         """Return all manual overrides."""

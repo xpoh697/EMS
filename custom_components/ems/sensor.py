@@ -44,6 +44,12 @@ from .const import (
     CONF_PV_FORECAST_TODAY,
     CONF_PV_FORECAST_TOMORROW,
     CONF_STATISTICS_DAYS,
+    CONF_LOAD_PROFILE_MODE,
+    CONF_OUTSIDE_TEMP_ENTITY,
+    CONF_WEATHER_ENTITY,
+    LOAD_PROFILE_P50,
+    LOAD_PROFILE_P85,
+    DEFAULT_LOAD_PROFILE_MODE,
     CONF_FALLBACK_CONSUMPTION,
     CONF_DEBUG,
     CONF_VACATION_MODE_ENTITY,
@@ -687,6 +693,8 @@ async def async_setup_entry(
 
     entities = []
 
+    load_profile_mode_cfg = options.get(CONF_LOAD_PROFILE_MODE, config.get(CONF_LOAD_PROFILE_MODE, DEFAULT_LOAD_PROFILE_MODE))
+
     if target_sensor_id:
         entities.append(
             EmsLoadConsumptionSensor(
@@ -696,6 +704,7 @@ async def async_setup_entry(
                 statistics_days,
                 fallback_consumption,
                 elec_boiler_energy_id,
+                load_profile_mode_cfg,
             )
         )
 
@@ -901,6 +910,7 @@ class EmsLoadConsumptionSensor(RestoreSensor, SensorEntity):
         statistics_days: int,
         fallback_consumption: float,
         boiler_sensor_id: str | None = None,
+        load_profile_mode: str = DEFAULT_LOAD_PROFILE_MODE,
     ) -> None:
         """Initialize the load consumption sensor."""
         self._entry_id = entry_id
@@ -909,6 +919,7 @@ class EmsLoadConsumptionSensor(RestoreSensor, SensorEntity):
         self._boiler_sensor_id = boiler_sensor_id
         self._statistics_days = statistics_days
         self._fallback_consumption = fallback_consumption
+        self._load_profile_mode = load_profile_mode
 
         self._attr_name = "Load Consumption"
         self._attr_unique_id = f"{entry_id}_load_consumption"
@@ -929,6 +940,13 @@ class EmsLoadConsumptionSensor(RestoreSensor, SensorEntity):
         for weekday in range(7):
             self._averages[weekday] = [self._fallback_consumption] * 24
             self._boiler_averages[weekday] = [0.0] * 24
+
+        self._load_profiles: dict[str, list[float]] = {
+            "p50_workday": [self._fallback_consumption] * 24,
+            "p85_workday": [self._fallback_consumption] * 24,
+            "p50_weekend": [self._fallback_consumption] * 24,
+            "p85_weekend": [self._fallback_consumption] * 24,
+        }
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -962,9 +980,26 @@ class EmsLoadConsumptionSensor(RestoreSensor, SensorEntity):
         now = dt_util.now()
         today_weekday = now.weekday()
 
+        is_workday_today = today_weekday < 5
+        p50_today = self._load_profiles.get(
+            "p50_workday" if is_workday_today else "p50_weekend",
+            [self._fallback_consumption] * 24,
+        )
+        p85_today = self._load_profiles.get(
+            "p85_workday" if is_workday_today else "p85_weekend",
+            [self._fallback_consumption] * 24,
+        )
+
         attrs = {
             "today": self._today_consumption,
             "average_today": self._averages.get(today_weekday, [self._fallback_consumption] * 24),
+            "p50_today": p50_today,
+            "p85_today": p85_today,
+            "p50_workday": self._load_profiles.get("p50_workday", [self._fallback_consumption] * 24),
+            "p85_workday": self._load_profiles.get("p85_workday", [self._fallback_consumption] * 24),
+            "p50_weekend": self._load_profiles.get("p50_weekend", [self._fallback_consumption] * 24),
+            "p85_weekend": self._load_profiles.get("p85_weekend", [self._fallback_consumption] * 24),
+            "configured_profile_mode": self._load_profile_mode,
             "last_total_value": self._last_total_value,
             "last_hour": self._last_hour,
             "last_day": self._last_day,
@@ -1048,12 +1083,13 @@ class EmsLoadConsumptionSensor(RestoreSensor, SensorEntity):
 
     async def async_update_averages(self) -> None:
         """Fetch average hourly consumption for each weekday from DB statistics."""
-        from .statistics import async_get_average_hourly_consumption
+        from .statistics import async_get_average_hourly_consumption, async_get_load_profiles
 
-        ems_log(self.hass, _LOGGER, logging.DEBUG, "Updating EMS weekday average statistics profiles")
+        ems_log(self.hass, _LOGGER, logging.DEBUG, "Updating EMS weekday average and P50/P85 statistics profiles")
         
         tasks = [
-            async_get_average_hourly_consumption(self.hass, self._target_sensor_id, self._statistics_days)
+            async_get_average_hourly_consumption(self.hass, self._target_sensor_id, self._statistics_days),
+            async_get_load_profiles(self.hass, self._target_sensor_id, self._statistics_days),
         ]
         if self._boiler_sensor_id:
             tasks.append(
@@ -1063,7 +1099,22 @@ class EmsLoadConsumptionSensor(RestoreSensor, SensorEntity):
         results = await asyncio.gather(*tasks, return_exceptions=True)
         
         averages = results[0] if not isinstance(results[0], Exception) else None
-        boiler_averages = results[1] if self._boiler_sensor_id and len(results) > 1 and not isinstance(results[1], Exception) else None
+        load_profiles = results[1] if len(results) > 1 and not isinstance(results[1], Exception) else None
+        boiler_averages = results[2] if self._boiler_sensor_id and len(results) > 2 and not isinstance(results[2], Exception) else None
+
+        if load_profiles:
+            for key in ("p50_workday", "p85_workday", "p50_weekend", "p85_weekend"):
+                prof_list = []
+                prof_map = load_profiles.get(key, {})
+                for hour in range(24):
+                    val = prof_map.get(hour, 0.0)
+                    if val <= 0.0:
+                        val = self._fallback_consumption
+                    prof_list.append(round(val, 4))
+                self._load_profiles[key] = prof_list
+        else:
+            for key in ("p50_workday", "p85_workday", "p50_weekend", "p85_weekend"):
+                self._load_profiles[key] = [self._fallback_consumption] * 24
 
         if averages:
             for weekday in range(7):
@@ -1757,6 +1808,17 @@ class EmsDpSensor(SensorEntity):
         self._last_hour_action: str | None = None
         self._last_action_hour: int = -1
         self._monthly_limit_snapshot: dict[str, Any] = {}
+        self._temp_scaling_info: dict[str, Any] = {}
+        self._cached_hist_avg_temp: float | None = None
+        self._cached_hist_temp_ts: datetime | None = None
+        self._cached_tomorrow_temp: float | None = None
+        self._cached_tomorrow_temp_ts: datetime | None = None
+        self._cached_hist_hourly_temps: dict[int, float] = {}
+        self._cached_fcst_hourly_temps: dict = {}
+        self._cached_fcst_daily_temps: dict = {}
+        self._midnight_timer_unsub: Any = None
+        self._last_dp_buy_prices: list[float] | None = None
+        self._last_dp_sell_prices: list[float] | None = None
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -1807,6 +1869,16 @@ class EmsDpSensor(SensorEntity):
             "monthly_export_remaining_kwh": self._monthly_limit_snapshot.get("remaining_kwh"),
             "monthly_export_safety_margin_kwh": self._monthly_limit_snapshot.get("safety_margin_kwh"),
             "monthly_export_limit_reached": self._monthly_limit_snapshot.get("limit_reached", False),
+            "temp_factor_today": self._temp_scaling_info.get("factor_today", 1.0),
+            "temp_factor_tomorrow": self._temp_scaling_info.get("factor_tomorrow", 1.0),
+            "hist_avg_temp": self._temp_scaling_info.get("hist_avg_temp"),
+            "outside_temp_now": self._temp_scaling_info.get("outside_temp_now"),
+            "forecast_temp_tomorrow": self._temp_scaling_info.get("forecast_temp_tomorrow"),
+            "temp_factors_today": self._temp_scaling_info.get("factors_today"),
+            "temp_factors_tomorrow": self._temp_scaling_info.get("factors_tomorrow"),
+            "hist_hourly_temps": self._temp_scaling_info.get("hist_hourly_temps"),
+            "fcst_hourly_temps_today": self._temp_scaling_info.get("fcst_hourly_temps_today"),
+            "fcst_hourly_temps_tomorrow": self._temp_scaling_info.get("fcst_hourly_temps_tomorrow"),
         }
 
     async def async_added_to_hass(self) -> None:
@@ -1883,10 +1955,31 @@ class EmsDpSensor(SensorEntity):
         )
 
     async def _async_hourly_trigger(self, datetime_now) -> None:
-        """Handle hourly recalculation."""
-        ems_log(self.hass, _LOGGER, logging.DEBUG, "EMS DP: hourly recalculation triggered")
+        """Handle hourly recalculation (with 60s midnight pause for price rollover)."""
+        now = dt_util.now()
         storage = self.hass.data[DOMAIN][self._entry_id]["storage"]
-        storage.cleanup_old_dates(dt_util.now().strftime("%Y-%m-%d"))
+        storage.cleanup_old_dates(now.strftime("%Y-%m-%d"))
+
+        if now.hour == 0 and now.minute == 0:
+            ems_log(
+                self.hass,
+                _LOGGER,
+                logging.INFO,
+                "EMS DP: midnight detected — pausing 60s for price sensor rollover",
+            )
+            if self._midnight_timer_unsub is not None:
+                self._midnight_timer_unsub()
+                self._midnight_timer_unsub = None
+
+            async def _run_after_midnight_pause(_now) -> None:
+                self._midnight_timer_unsub = None
+                ems_log(self.hass, _LOGGER, logging.INFO, "EMS DP: midnight 60s pause elapsed — forcing recalculation")
+                await self.async_update_strategy(force=True)
+
+            self._midnight_timer_unsub = async_call_later(self.hass, 60, _run_after_midnight_pause)
+            return
+
+        ems_log(self.hass, _LOGGER, logging.DEBUG, "EMS DP: hourly recalculation triggered")
         await self.async_update_strategy(force=True)
 
     async def _async_force_update(self, event) -> None:
@@ -2011,7 +2104,29 @@ class EmsDpSensor(SensorEntity):
                 or (getattr(self, "_tomorrow_is_forecast", False) and not tomorrow_is_fcst_now and tomorrow_source in ("pstryk", "fixed"))
             )
 
-            force = (was_invalid and is_valid) or (has_no_prices_in_plan and has_prices_now) or tomorrow_prices_just_arrived
+            sell_prices_today = self.hass.data.get(DOMAIN, {}).get("price_sell_today", [])
+            is_price_entity = entity_id in (
+                self._entry.options.get(CONF_PRICE_BUY_SENSOR, self._entry.data.get(CONF_PRICE_BUY_SENSOR)),
+                self._entry.options.get(CONF_PRICE_SELL_SENSOR, self._entry.data.get(CONF_PRICE_SELL_SENSOR)),
+            )
+            prices_changed = False
+            if is_price_entity and is_valid:
+                if (
+                    self._last_dp_buy_prices is None
+                    or list(buy_prices_today) != self._last_dp_buy_prices
+                    or list(sell_prices_today) != self._last_dp_sell_prices
+                ):
+                    prices_changed = True
+                    if self._midnight_timer_unsub is not None:
+                        self._midnight_timer_unsub()
+                        self._midnight_timer_unsub = None
+
+            force = (
+                (was_invalid and is_valid)
+                or (has_no_prices_in_plan and has_prices_now)
+                or tomorrow_prices_just_arrived
+                or prices_changed
+            )
             
             ems_log(
                 self.hass,
@@ -2052,6 +2167,16 @@ class EmsDpSensor(SensorEntity):
     async def async_update_strategy(self, force: bool = False) -> None:
         """Gather states and call DP execution inside executor pool."""
         now = dt_util.now()
+
+        # Midnight 60s guard: skip non-forced triggers in the first minute of the day
+        if not force and now.hour == 0 and now.minute == 0:
+            ems_log(
+                self.hass,
+                _LOGGER,
+                logging.DEBUG,
+                "EMS DP: skipping non-forced update during midnight 60s price rollover window",
+            )
+            return
 
         # Debounce/cooldown check
         if not force and self._reactive_debounce_time is not None:
@@ -2318,8 +2443,8 @@ class EmsDpSensor(SensorEntity):
             self._boiler_average_budget_tomorrow = 0.0
             self._boiler_average_profile_tomorrow = [0.0] * 24
             if load_state:
-                raw_today = load_state.attributes.get("average_today", [fallback_consumption] * 24)
                 now = dt_util.now()
+                today_weekday = now.weekday()
                 tomorrow_weekday = (now + timedelta(days=1)).weekday()
                 day_keys = [
                     "average_monday", "average_tuesday", "average_wednesday",
@@ -2327,7 +2452,22 @@ class EmsDpSensor(SensorEntity):
                     "average_sunday",
                 ]
                 tomorrow_key = day_keys[tomorrow_weekday]
-                raw_tomorrow = load_state.attributes.get(tomorrow_key, [fallback_consumption] * 24)
+                fallback_today = load_state.attributes.get("average_today", [fallback_consumption] * 24)
+                fallback_tomorrow = load_state.attributes.get(tomorrow_key, [fallback_consumption] * 24)
+
+                load_profile_mode = options.get(
+                    CONF_LOAD_PROFILE_MODE,
+                    config.get(CONF_LOAD_PROFILE_MODE, DEFAULT_LOAD_PROFILE_MODE),
+                )
+                if load_profile_mode in (LOAD_PROFILE_P50, LOAD_PROFILE_P85):
+                    prefix = "p85" if load_profile_mode == LOAD_PROFILE_P85 else "p50"
+                    today_bucket = "workday" if today_weekday < 5 else "weekend"
+                    tomorrow_bucket = "workday" if tomorrow_weekday < 5 else "weekend"
+                    raw_today = load_state.attributes.get(f"{prefix}_{today_bucket}") or fallback_today
+                    raw_tomorrow = load_state.attributes.get(f"{prefix}_{tomorrow_bucket}") or fallback_tomorrow
+                else:
+                    raw_today = fallback_today
+                    raw_tomorrow = fallback_tomorrow
 
                 boiler_today = load_state.attributes.get("boiler_average_today", [0.0] * 24)
                 boiler_tomorrow = load_state.attributes.get(f"boiler_{tomorrow_key}", [0.0] * 24)
@@ -2383,10 +2523,113 @@ class EmsDpSensor(SensorEntity):
             buy_prices_tomorrow = safe_float_list(buy_prices_tomorrow, 0.0)
             sell_prices_today = safe_float_list(sell_prices_today, 0.0)
             sell_prices_tomorrow = safe_float_list(sell_prices_tomorrow, 0.0)
+            self._last_dp_buy_prices = list(buy_prices_today)
+            self._last_dp_sell_prices = list(sell_prices_today)
             pv_today = safe_float_list(pv_today, 0.0)
             pv_tomorrow = safe_float_list(pv_tomorrow, 0.0)
             consumption_today = safe_float_list(consumption_today, fallback_consumption)
             consumption_tomorrow = safe_float_list(consumption_tomorrow, fallback_consumption)
+
+            outside_temp_entity = options.get(CONF_OUTSIDE_TEMP_ENTITY, config.get(CONF_OUTSIDE_TEMP_ENTITY))
+            weather_entity = options.get(CONF_WEATHER_ENTITY, config.get(CONF_WEATHER_ENTITY))
+            if outside_temp_entity:
+                from .season_manager import (
+                    async_fetch_hourly_forecast_temps,
+                    compute_hourly_temp_load_factors,
+                )
+                from .statistics import async_get_hourly_average_temperatures
+
+                outside_temp_now: float | None = None
+                t_st = self.hass.states.get(outside_temp_entity)
+                if t_st and t_st.state not in (None, "unknown", "unavailable"):
+                    try:
+                        outside_temp_now = float(t_st.state)
+                    except (ValueError, TypeError):
+                        outside_temp_now = None
+
+                stats_days = int(options.get(CONF_STATISTICS_DAYS, config.get(CONF_STATISTICS_DAYS, DEFAULT_STATISTICS_DAYS)))
+                if self._cached_hist_temp_ts is None or (now - self._cached_hist_temp_ts).total_seconds() > 1800:
+                    hist_hourly, hist_overall = await async_get_hourly_average_temperatures(
+                        self.hass, outside_temp_entity, stats_days
+                    )
+                    if hist_overall is not None:
+                        self._cached_hist_hourly_temps = hist_hourly
+                        self._cached_hist_avg_temp = hist_overall
+                        self._cached_hist_temp_ts = now
+
+                today_d = now.date()
+                tomorrow_d = (now + timedelta(days=1)).date()
+                if weather_entity and (
+                    self._cached_tomorrow_temp_ts is None
+                    or (now - self._cached_tomorrow_temp_ts).total_seconds() > 1800
+                    or tomorrow_d not in self._cached_fcst_hourly_temps
+                ):
+                    h_fcst, d_fcst = await async_fetch_hourly_forecast_temps(
+                        self.hass, weather_entity, [today_d, tomorrow_d]
+                    )
+                    self._cached_fcst_hourly_temps = h_fcst
+                    self._cached_fcst_daily_temps = d_fcst
+                    self._cached_tomorrow_temp = d_fcst.get(tomorrow_d)
+                    self._cached_tomorrow_temp_ts = now
+
+                today_fcst_hours = dict(self._cached_fcst_hourly_temps.get(today_d, {}))
+                if outside_temp_now is not None:
+                    today_fcst_hours[now.hour] = outside_temp_now
+                today_fallback_t = self._cached_fcst_daily_temps.get(today_d)
+                if today_fallback_t is None:
+                    today_fallback_t = outside_temp_now
+
+                tomorrow_fcst_hours = dict(self._cached_fcst_hourly_temps.get(tomorrow_d, {}))
+                forecast_temp_tomorrow = self._cached_tomorrow_temp if self._cached_tomorrow_temp is not None else outside_temp_now
+
+                factors_today = compute_hourly_temp_load_factors(
+                    today_fcst_hours,
+                    self._cached_hist_hourly_temps,
+                    fallback_temp=today_fallback_t,
+                    fallback_hist=self._cached_hist_avg_temp,
+                )
+                factors_tomorrow = compute_hourly_temp_load_factors(
+                    tomorrow_fcst_hours,
+                    self._cached_hist_hourly_temps,
+                    fallback_temp=forecast_temp_tomorrow,
+                    fallback_hist=self._cached_hist_avg_temp,
+                )
+
+                consumption_today = [
+                    round(v * factors_today[h], 4) if h < len(factors_today) else v
+                    for h, v in enumerate(consumption_today)
+                ]
+                consumption_tomorrow = [
+                    round(v * factors_tomorrow[h], 4) if h < len(factors_tomorrow) else v
+                    for h, v in enumerate(consumption_tomorrow)
+                ]
+
+                rem_factors_today = factors_today[now.hour:] if now.hour < len(factors_today) else factors_today
+                avg_factor_today = round(sum(rem_factors_today) / len(rem_factors_today), 4) if rem_factors_today else 1.0
+                avg_factor_tomorrow = round(sum(factors_tomorrow) / len(factors_tomorrow), 4) if factors_tomorrow else 1.0
+
+                self._temp_scaling_info = {
+                    "factor_today": avg_factor_today,
+                    "factor_tomorrow": avg_factor_tomorrow,
+                    "factors_today": factors_today,
+                    "factors_tomorrow": factors_tomorrow,
+                    "hist_hourly_temps": self._cached_hist_hourly_temps,
+                    "fcst_hourly_temps_today": today_fcst_hours,
+                    "fcst_hourly_temps_tomorrow": tomorrow_fcst_hours,
+                    "hist_avg_temp": self._cached_hist_avg_temp,
+                    "outside_temp_now": outside_temp_now,
+                    "forecast_temp_tomorrow": forecast_temp_tomorrow,
+                }
+            else:
+                self._temp_scaling_info = {
+                    "factor_today": 1.0,
+                    "factor_tomorrow": 1.0,
+                    "factors_today": None,
+                    "factors_tomorrow": None,
+                    "hist_avg_temp": None,
+                    "outside_temp_now": None,
+                    "forecast_temp_tomorrow": None,
+                }
 
             storage = self.hass.data[DOMAIN][self._entry_id]["storage"]
             overrides = storage.get_overrides()
@@ -2562,6 +2805,7 @@ class EmsDpSensor(SensorEntity):
                 prior_grid_charge_buy_price=prior_grid_charge_buy_price,
                 preservation_target_soc=preservation_target_soc,
                 storage_floor_soc=storage_floor_soc,
+                end_horizon_reserve_enabled=bool(getattr(storage, "end_horizon_reserve_enabled", True)),
             )
             result = await self.hass.async_add_executor_job(func)
 
@@ -2702,6 +2946,7 @@ class EmsDpSensor(SensorEntity):
         prior_grid_charge_buy_price: float | None = None,
         preservation_target_soc: float = 0.0,
         storage_floor_soc: float = 0.0,
+        end_horizon_reserve_enabled: bool = True,
     ) -> dict[str, Any]:
         """Build grid of slots and call DP core helper."""
         from . import dp_engine
@@ -2782,7 +3027,7 @@ class EmsDpSensor(SensorEntity):
 
         profile = consumption_tomorrow if has_tomorrow_prices else consumption_today
         reserve = sum(profile[h] for h in night_hours if h < len(profile))
-        min_end_usable = min(reserve, usable_capacity)
+        min_end_usable = min(reserve, usable_capacity) if end_horizon_reserve_enabled else 0.0
 
         # Dynamically obtain live weekly round-trip efficiency from sensor/bus
         if weekly_rte is None:
@@ -2934,8 +3179,9 @@ class EmsDpSensor(SensorEntity):
             # last sell use the lower morning limit (allows deeper self-consumption).
             if (dp_config.battery_min_soc_evening or 0) > (dp_config.battery_min_soc_morning or 0):
                 _lsh = stats.get("last_sell_hour_by_date", {})
-                if _lsh != dp_config.last_sell_hour_by_date:
+                if _lsh != dp_config.last_sell_hour_by_date or not dp_config.sales_resolved:
                     dp_config.last_sell_hour_by_date = _lsh
+                    dp_config.sales_resolved = True
                     (
                         chg_h,
                         dis_h,
@@ -2965,6 +3211,8 @@ class EmsDpSensor(SensorEntity):
                     dp_config.min_energy_to_discharge,
                 )
                 dp_config.disable_discharge = True
+                dp_config.last_sell_hour_by_date = {}
+                dp_config.sales_resolved = True
                 (
                     chg_h,
                     dis_h,
@@ -7668,6 +7916,7 @@ class EmsWeekdayPriceBaselineSensor(SensorEntity):
             "weekday_medians": stats_info.get("weekday_medians", {}),
             "weekday_sample_counts": stats_info.get("weekday_sample_counts", {}),
             "recorded_dates_count": stats_info.get("recorded_dates_count", 0),
+            "trend_factor": stats_info.get("trend_factor", 1.0),
         }
         if write_state and self.hass is not None:
             self.async_write_ha_state()

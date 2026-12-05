@@ -23,6 +23,7 @@ async def async_setup_entry(
         EmsCheapDayPrechargeSwitch(entry.entry_id, entry.title, storage),
         EmsLimitExportMonthlyPvSwitch(entry.entry_id, entry.title, storage),
         EmsWinterPreservationSwitch(entry.entry_id, entry.title, storage),
+        EmsEndHorizonReserveSwitch(entry.entry_id, entry.title, storage),
     ])
 
 
@@ -164,6 +165,52 @@ class EmsWinterPreservationSwitch(SwitchEntity):
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off winter preservation mode."""
         self._storage.winter_preservation_enabled = False
+        await self._storage.async_save()
+        self.async_write_ha_state()
+        self.hass.bus.async_fire("ems_schedule_updated")
+
+
+class EmsEndHorizonReserveSwitch(SwitchEntity):
+    """Switch to enable/disable the night reserve floor at the end of the DP horizon."""
+
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:battery-lock-open-outline"
+
+    def __init__(self, entry_id: str, device_name: str, storage: Any) -> None:
+        """Initialize the end-horizon reserve switch."""
+        self._entry_id = entry_id
+        self._device_name = device_name
+        self._storage = storage
+        self._attr_name = "End Horizon Night Reserve"
+        self._attr_unique_id = f"{entry_id}_end_horizon_reserve"
+        self.entity_id = "switch.ems_end_horizon_reserve"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return device registry information."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._entry_id)},
+            name=self._device_name,
+            manufacturer="Energy Trader System",
+            model="EMS Controller",
+            sw_version=VERSION,
+        )
+
+    @property
+    def is_on(self) -> bool:
+        """Return True if end-of-horizon night reserve is enabled."""
+        return bool(getattr(self._storage, "end_horizon_reserve_enabled", True))
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Turn on end-of-horizon night reserve."""
+        self._storage.end_horizon_reserve_enabled = True
+        await self._storage.async_save()
+        self.async_write_ha_state()
+        self.hass.bus.async_fire("ems_schedule_updated")
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Turn off end-of-horizon night reserve."""
+        self._storage.end_horizon_reserve_enabled = False
         await self._storage.async_save()
         self.async_write_ha_state()
         self.hass.bus.async_fire("ems_schedule_updated")

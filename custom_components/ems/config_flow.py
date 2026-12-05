@@ -19,6 +19,13 @@ from .const import (
     CONF_PV_FORECAST_TODAY,
     CONF_PV_FORECAST_TOMORROW,
     CONF_STATISTICS_DAYS,
+    CONF_LOAD_PROFILE_MODE,
+    CONF_OUTSIDE_TEMP_ENTITY,
+    CONF_WEATHER_ENTITY,
+    LOAD_PROFILE_P50,
+    LOAD_PROFILE_P85,
+    LOAD_PROFILE_MEAN,
+    DEFAULT_LOAD_PROFILE_MODE,
     CONF_FALLBACK_CONSUMPTION,
     CONF_DEBUG,
     CONF_VACATION_MODE_ENTITY,
@@ -147,6 +154,8 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
                 return await self.async_step_battery_optimization()
             if category == "boiler":
                 return await self.async_step_boiler()
+            if category == "weather":
+                return await self.async_step_weather()
 
         return self.async_show_form(
             step_id="init",
@@ -159,6 +168,7 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
                             {"value": "financial", "label": "Financial"},
                             {"value": "battery_optimization", "label": "Battery optimization"},
                             {"value": "boiler", "label": "Boiler Configuration"},
+                            {"value": "weather", "label": "Weather & Temperature"},
                         ],
                         mode=selector.SelectSelectorMode.DROPDOWN,
                     )
@@ -179,6 +189,7 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
             return str(val[0]) if isinstance(val, (list, tuple)) else str(val)
 
         stats_days = self._user_input.get(CONF_STATISTICS_DAYS, DEFAULT_STATISTICS_DAYS)
+        load_profile_mode = self._user_input.get(CONF_LOAD_PROFILE_MODE, DEFAULT_LOAD_PROFILE_MODE)
         fallback_cons = self._user_input.get(CONF_FALLBACK_CONSUMPTION, DEFAULT_FALLBACK_CONSUMPTION)
         debug_val = self._user_input.get(CONF_DEBUG, DEFAULT_DEBUG)
         vacation_entity_val = self._user_input.get(CONF_VACATION_MODE_ENTITY)
@@ -274,6 +285,17 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
             )
         )
 
+        schema_dict[vol.Required(CONF_LOAD_PROFILE_MODE, default=load_profile_mode)] = selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=[
+                    {"value": LOAD_PROFILE_P50, "label": "P50 (Median - ignores spikes)"},
+                    {"value": LOAD_PROFILE_P85, "label": "P85 (Conservative - covers 85% of days)"},
+                    {"value": LOAD_PROFILE_MEAN, "label": "Mean (Legacy weekday average)"},
+                ],
+                mode=selector.SelectSelectorMode.DROPDOWN,
+            )
+        )
+
         # 4. System Settings
         schema_dict[vol.Required(CONF_DEBUG, default=debug_val)] = selector.BooleanSelector()
 
@@ -290,6 +312,48 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
         return self.async_show_form(
             step_id="basic_settings",
             data_schema=vol.Schema(schema_dict)
+        )
+
+    async def async_step_weather(self, user_input=None):
+        """Handle the Weather & Temperature settings step."""
+        if user_input is not None:
+            for opt_key in (CONF_OUTSIDE_TEMP_ENTITY, CONF_WEATHER_ENTITY):
+                if opt_key not in user_input:
+                    self._user_input.pop(opt_key, None)
+            self._user_input.update(user_input)
+            return self.async_create_entry(title="", data=self._user_input)
+
+        def get_value(key):
+            val = self._user_input.get(key)
+            if not val or val == "undefined":
+                return None
+            return str(val[0]) if isinstance(val, (list, tuple)) else str(val)
+
+        schema_dict = {}
+
+        val_outside_temp = get_value(CONF_OUTSIDE_TEMP_ENTITY)
+        if val_outside_temp:
+            schema_dict[vol.Optional(CONF_OUTSIDE_TEMP_ENTITY, default=val_outside_temp)] = selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="sensor")
+            )
+        else:
+            schema_dict[vol.Optional(CONF_OUTSIDE_TEMP_ENTITY)] = selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="sensor")
+            )
+
+        val_weather = get_value(CONF_WEATHER_ENTITY)
+        if val_weather:
+            schema_dict[vol.Optional(CONF_WEATHER_ENTITY, default=val_weather)] = selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="weather")
+            )
+        else:
+            schema_dict[vol.Optional(CONF_WEATHER_ENTITY)] = selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="weather")
+            )
+
+        return self.async_show_form(
+            step_id="weather",
+            data_schema=vol.Schema(schema_dict),
         )
 
     async def async_step_pv_forecast(self, user_input=None):

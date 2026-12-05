@@ -17,6 +17,9 @@ CONF_PV_GENERATION_TODAY = "pv_generation_today"
 CONF_PV_FORECAST_TODAY = "pv_forecast_today"
 CONF_PV_FORECAST_TOMORROW = "pv_forecast_tomorrow"
 CONF_STATISTICS_DAYS = "statistics_days"
+CONF_LOAD_PROFILE_MODE = "load_profile_mode"
+CONF_OUTSIDE_TEMP_ENTITY = "outside_temp_entity"
+CONF_WEATHER_ENTITY = "weather_entity"
 CONF_FALLBACK_CONSUMPTION = "fallback_consumption"
 CONF_DEBUG = "debug"
 CONF_VACATION_MODE_ENTITY = "vacation_mode_entity"
@@ -82,6 +85,10 @@ CONF_BAT_SOC_EMERGENCY = "bat_soc_emergency"
 
 # Default values
 DEFAULT_STATISTICS_DAYS = 14
+LOAD_PROFILE_P50 = "p50"
+LOAD_PROFILE_P85 = "p85"
+LOAD_PROFILE_MEAN = "mean"
+DEFAULT_LOAD_PROFILE_MODE = LOAD_PROFILE_P50
 DEFAULT_FALLBACK_CONSUMPTION = 0.5
 DEFAULT_DEBUG = False
 

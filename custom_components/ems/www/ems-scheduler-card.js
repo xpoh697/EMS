@@ -111,6 +111,7 @@ class EmsSchedulerCard extends HTMLElement {
     this._initialized = false;
     this._activeTab = 'plan';
     this._selectedDay = 'today';
+    this._userSelectedDay = false;
     this._lastStatsKey = null;
     this._consumptionEntityId = 'sensor.load_consumption_2'; // fallback until WS resolves
     this._wsConfigFetched = false;
@@ -836,6 +837,12 @@ class EmsSchedulerCard extends HTMLElement {
             <span class="stats-title">Load Consumption Profile</span>
             <select id="day-select" class="day-select">
               <option value="today">Today / Avg Today</option>
+              <option value="p50_today">Today / P50 (Median)</option>
+              <option value="p85_today">Today / P85 (Conservative)</option>
+              <option value="p50_workday">Workday P50</option>
+              <option value="p85_workday">Workday P85</option>
+              <option value="p50_weekend">Weekend P50</option>
+              <option value="p85_weekend">Weekend P85</option>
               <option value="monday">Monday Average</option>
               <option value="tuesday">Tuesday Average</option>
               <option value="wednesday">Wednesday Average</option>
@@ -979,6 +986,19 @@ class EmsSchedulerCard extends HTMLElement {
                   </span>
                   <span class="soc-badge"><b id="info-forecast-soc">-</b></span>
                 </div>
+                <div class="info-row" id="info-temp-row" style="display: none;">
+                  <span class="info-label">
+                    <ha-icon icon="mdi:thermometer" class="info-icon" style="color: #ff9800;"></ha-icon>
+                    <span>Temp (Hist / Fcst / K)</span>
+                  </span>
+                  <b class="info-value">
+                    <span id="info-temp-hist">--</span>
+                    <span class="divider"> / </span>
+                    <span id="info-temp-fcst">--</span>
+                    <span class="divider"> / </span>
+                    <span id="info-temp-factor" style="color: #03a9f4;">1.00x</span>
+                  </b>
+                </div>
                 <div class="reason-box">
                   <ha-icon icon="mdi:information-outline" class="reason-icon"></ha-icon>
                   <span id="info-reason">-</span>
@@ -1046,6 +1066,7 @@ class EmsSchedulerCard extends HTMLElement {
     const daySelect = this.shadowRoot.getElementById('day-select');
     if (daySelect) {
       daySelect.addEventListener('change', (e) => {
+        this._userSelectedDay = true;
         this._selectedDay = e.target.value;
         // Reset cache key so chart redraws immediately
         const container = this.shadowRoot.getElementById('chart-svg-container');
@@ -1635,6 +1656,16 @@ class EmsSchedulerCard extends HTMLElement {
     if (consumptionState && consumptionState.attributes) {
       const attrs = consumptionState.attributes;
 
+      if (!this._userSelectedDay && attrs.configured_profile_mode) {
+        const modeMap = { p50: 'p50_today', p85: 'p85_today', mean: 'today' };
+        const defaultDay = modeMap[attrs.configured_profile_mode] || 'today';
+        if (this._selectedDay !== defaultDay) {
+          this._selectedDay = defaultDay;
+          const daySelect = this.shadowRoot && this.shadowRoot.getElementById('day-select');
+          if (daySelect) daySelect.value = defaultDay;
+        }
+      }
+
       // HA attributes can arrive as Proxy/Object — always convert to plain array
       const toArray = (val) => {
         if (!val) return null;
@@ -1648,13 +1679,16 @@ class EmsSchedulerCard extends HTMLElement {
         actual = todayRaw.map(v => parseFloat(v) || 0);
       }
 
-      const avgKey = this._selectedDay === 'today' ? 'average_today' : `average_${this._selectedDay}`;
+      const directProfiles = ['p50_today', 'p85_today', 'p50_workday', 'p85_workday', 'p50_weekend', 'p85_weekend'];
+      const avgKey = directProfiles.includes(this._selectedDay)
+        ? this._selectedDay
+        : (this._selectedDay === 'today' ? 'average_today' : `average_${this._selectedDay}`);
       const avgRaw = toArray(attrs[avgKey]) || toArray(attrs.average_today);
       if (avgRaw) {
         average = avgRaw.map(v => parseFloat(v) || 0);
       }
 
-      const boilerKey = this._selectedDay === 'today' ? 'boiler_average_today' : `boiler_average_${this._selectedDay}`;
+      const boilerKey = (this._selectedDay === 'today' || directProfiles.includes(this._selectedDay)) ? 'boiler_average_today' : `boiler_average_${this._selectedDay}`;
       const boilerRaw = toArray(attrs[boilerKey]) || toArray(attrs.boiler_average_today);
       if (boilerRaw) {
         boilerAverage = boilerRaw.map(v => parseFloat(v) || 0);
@@ -2729,6 +2763,44 @@ class EmsSchedulerCard extends HTMLElement {
     const forecastEl = this.shadowRoot.getElementById('info-forecast-soc');
     if (forecastEl) {
       forecastEl.innerText = `${slot.soc !== undefined ? slot.soc.toFixed(1) : '--'}%`;
+    }
+
+    const tempRow = this.shadowRoot.getElementById('info-temp-row');
+    if (tempRow) {
+      const dpEntityId = attrs.profit_entity || 'sensor.dp';
+      const dpState = this._hass && this._hass.states ? this._hass.states[dpEntityId] : null;
+      const dpAttrs = (dpState && dpState.attributes) ? dpState.attributes : attrs;
+      const histMap = dpAttrs.hist_hourly_temps || {};
+      const nowD = new Date();
+      const pad2 = (n) => String(n).padStart(2, '0');
+      const todayIso = `${nowD.getFullYear()}-${pad2(nowD.getMonth() + 1)}-${pad2(nowD.getDate())}`;
+      const isTodaySlot = (dateStr === todayIso);
+      const fcstMap = isTodaySlot ? (dpAttrs.fcst_hourly_temps_today || {}) : (dpAttrs.fcst_hourly_temps_tomorrow || {});
+      const factorsArr = isTodaySlot ? (dpAttrs.temp_factors_today || []) : (dpAttrs.temp_factors_tomorrow || []);
+
+      const tHist = histMap[hourVal] !== undefined ? histMap[hourVal] : (histMap[String(hourVal)] !== undefined ? histMap[String(hourVal)] : dpAttrs.hist_avg_temp);
+      const tFcst = fcstMap[hourVal] !== undefined ? fcstMap[hourVal] : (fcstMap[String(hourVal)] !== undefined ? fcstMap[String(hourVal)] : (isTodaySlot ? dpAttrs.outside_temp_now : dpAttrs.forecast_temp_tomorrow));
+      const tFactor = (Array.isArray(factorsArr) && factorsArr[hourVal] !== undefined) ? parseFloat(factorsArr[hourVal]) : null;
+
+      if (tHist !== undefined && tHist !== null || tFcst !== undefined && tFcst !== null || tFactor !== null) {
+        tempRow.style.display = 'flex';
+        const histEl = this.shadowRoot.getElementById('info-temp-hist');
+        const fcstEl = this.shadowRoot.getElementById('info-temp-fcst');
+        const facEl = this.shadowRoot.getElementById('info-temp-factor');
+        if (histEl) histEl.innerText = (tHist !== undefined && tHist !== null) ? `${parseFloat(tHist).toFixed(1)}°C` : '--';
+        if (fcstEl) fcstEl.innerText = (tFcst !== undefined && tFcst !== null) ? `${parseFloat(tFcst).toFixed(1)}°C` : '--';
+        if (facEl) {
+          if (tFactor !== null && !isNaN(tFactor)) {
+            facEl.innerText = `${tFactor.toFixed(2)}x`;
+            facEl.style.color = tFactor > 1.005 ? '#ff7043' : (tFactor < 0.995 ? '#66bb6a' : '#03a9f4');
+          } else {
+            facEl.innerText = '1.00x';
+            facEl.style.color = '#03a9f4';
+          }
+        }
+      } else {
+        tempRow.style.display = 'none';
+      }
     }
 
     this.shadowRoot.getElementById('modal').classList.add('open');

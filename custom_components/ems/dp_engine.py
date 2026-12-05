@@ -40,6 +40,7 @@ class DPConfig:
     eta_charge: float = 1.0
     eta_discharge: float = 1.0
     last_sell_hour_by_date: dict = field(default_factory=dict)
+    sales_resolved: bool = False
     tomorrow_is_forecast: bool = False
     max_daily_discharge_kwh: float = 0.0
     remaining_daily_discharge: dict = field(default_factory=dict)
@@ -73,11 +74,11 @@ class DPConfig:
             return min_mo
 
         # If date is known and tracked, but has no sales planned:
-        if date and self.last_sell_hour_by_date and date not in self.last_sell_hour_by_date:
+        if date and (self.last_sell_hour_by_date or self.sales_resolved) and date not in self.last_sell_hour_by_date:
             return min_mo
 
         # Before sales are tracked (e.g. during Pass 1) or date is None:
-        if date is None or not self.last_sell_hour_by_date:
+        if date is None or (not self.last_sell_hour_by_date and not self.sales_resolved):
             if 0 <= hour < 10:
                 return min_mo
             return min_ev

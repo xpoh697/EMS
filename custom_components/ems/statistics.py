@@ -369,3 +369,262 @@ async def async_get_daily_min_prices_from_history(
     except Exception as err:
         _LOGGER.debug("EMS state price history lookup failed for %s: %s", sensor_id, err)
         return {}
+
+
+MAX_VALID_HOURLY_KWH = 30.0
+
+
+def calculate_percentile(values: list[float], p: float) -> float:
+    """Calculate the p-th percentile of a list of floats using linear interpolation."""
+    if not values:
+        return 0.0
+    import math
+
+    s = sorted(values)
+    k = (len(s) - 1) * (p / 100.0)
+    f = math.floor(k)
+    c = math.ceil(k)
+    if f == c:
+        return float(s[int(k)])
+    return float(s[int(f)] * (c - k) + s[int(c)] * (k - f))
+
+
+def calculate_load_profiles_from_stats(
+    stats_list: list,
+    tzinfo,
+    max_valid_kwh: float = MAX_VALID_HOURLY_KWH,
+) -> dict[str, dict[int, float]] | None:
+    """Compute P50, P85, and Mean hourly profiles split by workday vs weekend.
+
+    Filters out negative deltas (meter resets) and extreme outliers (> max_valid_kwh).
+    Falls back to the combined pool if workday or weekend has no samples for an hour.
+    """
+    if not stats_list:
+        return None
+
+    import math
+
+    workday_hours: dict[int, list[float]] = {h: [] for h in range(24)}
+    weekend_hours: dict[int, list[float]] = {h: [] for h in range(24)}
+    all_hours: dict[int, list[float]] = {h: [] for h in range(24)}
+
+    valid_points = 0
+    for i in range(1, len(stats_list)):
+        prev_sum = stats_list[i - 1].get("sum")
+        curr_sum = stats_list[i].get("sum")
+        if prev_sum is None or curr_sum is None:
+            continue
+
+        try:
+            delta = float(curr_sum) - float(prev_sum)
+        except (ValueError, TypeError):
+            continue
+
+        if math.isnan(delta) or math.isinf(delta) or delta < 0.0 or delta > max_valid_kwh:
+            continue
+
+        start = stats_list[i].get("start")
+        if isinstance(start, (int, float)):
+            entry_dt = datetime.fromtimestamp(start, tz=tzinfo)
+        elif isinstance(start, datetime):
+            entry_dt = start.astimezone(tzinfo) if start.tzinfo else start.replace(tzinfo=tzinfo)
+        else:
+            continue
+
+        hour = entry_dt.hour
+        all_hours[hour].append(delta)
+        if entry_dt.weekday() < 5:
+            workday_hours[hour].append(delta)
+        else:
+            weekend_hours[hour].append(delta)
+        valid_points += 1
+
+    if valid_points == 0:
+        return None
+
+    profiles: dict[str, dict[int, float]] = {
+        "p50_workday": {},
+        "p85_workday": {},
+        "p50_weekend": {},
+        "p85_weekend": {},
+        "mean_workday": {},
+        "mean_weekend": {},
+    }
+
+    for h in range(24):
+        wd_vals = workday_hours[h] if workday_hours[h] else all_hours[h]
+        we_vals = weekend_hours[h] if weekend_hours[h] else all_hours[h]
+
+        profiles["p50_workday"][h] = round(calculate_percentile(wd_vals, 50.0), 4) if wd_vals else 0.0
+        profiles["p85_workday"][h] = round(calculate_percentile(wd_vals, 85.0), 4) if wd_vals else 0.0
+        profiles["mean_workday"][h] = round(sum(wd_vals) / len(wd_vals), 4) if wd_vals else 0.0
+
+        profiles["p50_weekend"][h] = round(calculate_percentile(we_vals, 50.0), 4) if we_vals else 0.0
+        profiles["p85_weekend"][h] = round(calculate_percentile(we_vals, 85.0), 4) if we_vals else 0.0
+        profiles["mean_weekend"][h] = round(sum(we_vals) / len(we_vals), 4) if we_vals else 0.0
+
+    return profiles
+
+
+async def async_get_load_profiles(
+    hass: HomeAssistant, sensor_id: str, days: int
+) -> dict[str, dict[int, float]] | None:
+    """Query hourly statistics and compute P50/P85 workday & weekend profiles."""
+    if "recorder" not in hass.config.components:
+        ems_log(hass, _LOGGER, logging.WARNING, "Recorder component is not loaded, cannot fetch load profiles")
+        return None
+
+    try:
+        from homeassistant.components.recorder.statistics import statistics_during_period
+    except ImportError:
+        ems_log(hass, _LOGGER, logging.WARNING, "Failed to import statistics helper from recorder")
+        return None
+
+    now = dt_util.now()
+    start_time = now - timedelta(days=days)
+
+    try:
+        stats = await hass.async_add_executor_job(
+            statistics_during_period,
+            hass,
+            start_time,
+            now,
+            {sensor_id},
+            "hour",
+            None,
+            {"sum"},
+        )
+    except Exception as err:
+        ems_log(hass, _LOGGER, logging.ERROR, "Error querying load profiles for %s: %s", sensor_id, err, exc_info=True)
+        return None
+
+    sensor_stats = stats.get(sensor_id, [])
+    if not sensor_stats:
+        return None
+
+    return await hass.async_add_executor_job(
+        calculate_load_profiles_from_stats,
+        sensor_stats,
+        now.tzinfo,
+    )
+
+
+async def async_get_average_temperature(
+    hass: HomeAssistant, sensor_id: str, days: int
+) -> float | None:
+    """Query hourly mean statistics for an outdoor temperature sensor over the last `days`."""
+    if not sensor_id or "recorder" not in hass.config.components:
+        return None
+
+    try:
+        from homeassistant.components.recorder.statistics import statistics_during_period
+    except ImportError:
+        return None
+
+    now = dt_util.now()
+    start_time = now - timedelta(days=days)
+
+    try:
+        stats = await hass.async_add_executor_job(
+            statistics_during_period,
+            hass,
+            start_time,
+            now,
+            {sensor_id},
+            "hour",
+            None,
+            {"mean"},
+        )
+    except Exception as err:
+        ems_log(hass, _LOGGER, logging.WARNING, "Error querying temperature statistics for %s: %s", sensor_id, err)
+        return None
+
+    rows = stats.get(sensor_id, [])
+    if not rows:
+        return None
+
+    vals: list[float] = []
+    for row in rows:
+        m = row.get("mean") if isinstance(row, dict) else None
+        if m is None:
+            continue
+        try:
+            f = float(m)
+            if -60.0 <= f <= 60.0:
+                vals.append(f)
+        except (ValueError, TypeError):
+            continue
+
+    if not vals:
+        return None
+    return round(sum(vals) / len(vals), 2)
+
+
+async def async_get_hourly_average_temperatures(
+    hass: HomeAssistant, sensor_id: str, days: int
+) -> tuple[dict[int, float], float | None]:
+    """Query hourly mean temperatures grouped by local hour (0..23) plus overall average."""
+    if not sensor_id or "recorder" not in hass.config.components:
+        return {}, None
+
+    try:
+        from homeassistant.components.recorder.statistics import statistics_during_period
+    except ImportError:
+        return {}, None
+
+    now = dt_util.now()
+    start_time = now - timedelta(days=days)
+
+    try:
+        stats = await hass.async_add_executor_job(
+            statistics_during_period,
+            hass,
+            start_time,
+            now,
+            {sensor_id},
+            "hour",
+            None,
+            {"mean"},
+        )
+    except Exception as err:
+        ems_log(hass, _LOGGER, logging.WARNING, "Error querying hourly temp statistics for %s: %s", sensor_id, err)
+        return {}, None
+
+    rows = stats.get(sensor_id, [])
+    if not rows:
+        return {}, None
+
+    by_hour: dict[int, list[float]] = {h: [] for h in range(24)}
+    all_vals: list[float] = []
+    tzinfo = now.tzinfo
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        m = row.get("mean")
+        start = row.get("start")
+        if m is None or start is None:
+            continue
+        try:
+            f = float(m)
+            if not (-60.0 <= f <= 60.0):
+                continue
+        except (ValueError, TypeError):
+            continue
+
+        if isinstance(start, (int, float)):
+            entry_dt = datetime.fromtimestamp(start, tz=tzinfo)
+        elif isinstance(start, datetime):
+            entry_dt = start.astimezone(tzinfo) if start.tzinfo else start.replace(tzinfo=tzinfo)
+        else:
+            continue
+
+        by_hour[entry_dt.hour].append(f)
+        all_vals.append(f)
+
+    if not all_vals:
+        return {}, None
+
+    hourly_avg = {h: round(sum(vals) / len(vals), 2) for h, vals in by_hour.items() if vals}
+    overall_avg = round(sum(all_vals) / len(all_vals), 2)
+    return hourly_avg, overall_avg
