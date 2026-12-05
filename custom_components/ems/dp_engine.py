@@ -1223,7 +1223,6 @@ def run_unified_dp(
             i for i in range(n_slots)
             if types_by_slot[i] == ACT_GRID_CHARGE
             and amounts_by_slot[i] > 0.0
-            and not scaled_slots[i].get("override")
         ]
         if gc_indices or config.prior_grid_charge_buy_price is not None:
             eta_c = config.eta_charge if config.eta_charge > 0.0 else 1.0

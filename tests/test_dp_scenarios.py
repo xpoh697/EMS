@@ -1421,7 +1421,7 @@ class TestDPScenarios(unittest.TestCase):
             battery_min_soc_evening=17.0,
             battery_min_soc_morning=12.0,
             min_energy_to_discharge=0.5,
-            min_arbitrage_profit=1.30,
+            min_arbitrage_profit=0.90,
             eta_charge=0.9338,
             eta_discharge=0.9338,
             tomorrow_is_forecast=True,
