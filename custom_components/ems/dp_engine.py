@@ -428,6 +428,194 @@ def _compute_arbitrage_gc_cap(
     allowed_arbitrage_gc = max(0.0, avail_cap - (net_solar_ahead * 0.85))
     return min(max_gc, allowed_arbitrage_gc)
 
+def _rebalance_grid_charge_sequence(
+    scaled_slots: list[dict[str, Any]],
+    types_by_slot: list[int],
+    amounts_by_slot: list[float],
+    current_usable: float,
+    usable_capacity: float,
+    energy_step: float,
+    cvcc_multipliers: list[float],
+    remaining_hour_fraction: float,
+    config: DPConfig,
+) -> int:
+    """Rebalance GRID_CHARGE amounts within contiguous charge/idle windows.
+
+    Shifts energy from more expensive slots to cheaper slots (e.g. when
+    lookahead caps limited an earlier slot) while strictly preserving
+    usable_capacity, CVCC charge limits, min_soc, and min_energy_to_discharge.
+    Returns the number of transfers applied.
+    """
+    n_slots = len(scaled_slots)
+    if n_slots <= 1 or energy_step <= 0.0 or config.battery_max_charge_power <= 0.0:
+        return 0
+
+    max_energy_idx = len(cvcc_multipliers) - 1
+    min_gc_steps = (
+        max(1, int(round(config.min_energy_to_discharge / energy_step)))
+        if config.min_energy_to_discharge > 0.0
+        else 1
+    )
+    min_gc_floor = min_gc_steps * energy_step
+
+    def _slot_pv_surplus(idx: int) -> float:
+        sl = scaled_slots[idx]
+        tot_c = (
+            float(sl.get("consumption_kwh", 0.0))
+            + float(sl.get("ev_kwh", 0.0))
+            + float(sl.get("planned_boiler_kwh", 0.0))
+        )
+        return max(0.0, float(sl.get("pv_kwh", 0.0)) - tot_c)
+
+    def _slot_min_usable(idx: int) -> float:
+        sl = scaled_slots[idx]
+        s_min_soc = config.get_min_soc(sl.get("hour", 0), sl.get("date"))
+        return max(0.0, (s_min_soc - config.battery_min_soc) / 100.0 * config.battery_capacity)
+
+    def _slot_max_charge(idx: int, start_usable: float) -> float:
+        state_idx = min(max_energy_idx, max(0, int(round(start_usable / energy_step))))
+        pwr = config.battery_max_charge_power * cvcc_multipliers[state_idx]
+        if idx == 0 and remaining_hour_fraction < 1.0:
+            pwr *= remaining_hour_fraction
+        return pwr
+
+    def _is_eligible(idx: int) -> bool:
+        return (
+            types_by_slot[idx] in (ACT_GRID_CHARGE, ACT_SOL)
+            and not scaled_slots[idx].get("override")
+            and _slot_pv_surplus(idx) <= 1e-6
+        )
+
+    start_usable_arr = [0.0] * (n_slots + 1)
+    u = current_usable
+    for k in range(n_slots):
+        start_usable_arr[k] = u
+        act_k = types_by_slot[k]
+        amt_k = amounts_by_slot[k]
+        if act_k in (ACT_GRID_CHARGE, ACT_PV_CHARGE):
+            u = min(usable_capacity, u + amt_k)
+        elif act_k in (ACT_DIS, ACT_SELF_CONSUME):
+            u = max(0.0, u - amt_k)
+    start_usable_arr[n_slots] = u
+
+    def _is_valid_transfer(i: int, j: int, steps: int) -> bool:
+        delta = round(steps * energy_step, 4)
+        lo = min(i, j)
+        hi = max(i, j)
+        sim_u = start_usable_arr[lo]
+        for k in range(lo, hi + 1):
+            amt_k = amounts_by_slot[k]
+            if k == i:
+                amt_k = round(amt_k + delta, 4)
+            elif k == j:
+                amt_k = round(amt_k - delta, 4)
+            if amt_k < -1e-6:
+                return False
+            if amt_k > 1e-6:
+                if amt_k > _slot_max_charge(k, sim_u) + 1e-6:
+                    return False
+                if k > 0 and config.min_energy_to_discharge > 0.0:
+                    avail_k = max(0.0, usable_capacity - sim_u)
+                    if amt_k < min_gc_floor - 1e-6 and avail_k >= config.min_energy_to_discharge - 1e-6:
+                        return False
+            if i > j:
+                min_u_k = _slot_min_usable(k)
+                if start_usable_arr[k] >= min_u_k - 1e-6 and sim_u < min_u_k - 1e-6:
+                    return False
+            sim_u += amt_k
+            if sim_u > usable_capacity + 1e-6 or sim_u < -1e-6:
+                return False
+        return True
+
+    transfers = 0
+    idx = 0
+    while idx < n_slots:
+        if not _is_eligible(idx):
+            idx += 1
+            continue
+        w_start = idx
+        while idx < n_slots and _is_eligible(idx):
+            idx += 1
+        w_end = idx
+        if w_end - w_start < 2:
+            continue
+
+        while True:
+            receivers = sorted(
+                range(w_start, w_end),
+                key=lambda k: (float(scaled_slots[k].get("buy_price", 0.0)), k),
+            )
+            donors = sorted(
+                (k for k in range(w_start, w_end) if types_by_slot[k] == ACT_GRID_CHARGE and amounts_by_slot[k] > 1e-6),
+                key=lambda k: (-float(scaled_slots[k].get("buy_price", 0.0)), -k),
+            )
+            if not donors:
+                break
+
+            moved = False
+            for j in donors:
+                buy_j = float(scaled_slots[j].get("buy_price", 0.0))
+                donor_steps = int(round(amounts_by_slot[j] / energy_step))
+                if donor_steps <= 0:
+                    continue
+                for i in receivers:
+                    if i == j:
+                        continue
+                    buy_i = float(scaled_slots[i].get("buy_price", 0.0))
+                    if buy_i + 1e-6 >= buy_j:
+                        break
+                    max_pwr_i = _slot_max_charge(i, start_usable_arr[i])
+                    headroom_steps = int((max_pwr_i - amounts_by_slot[i] + 1e-6) // energy_step)
+                    if headroom_steps <= 0:
+                        continue
+
+                    best_steps = 0
+                    if headroom_steps >= donor_steps and _is_valid_transfer(i, j, donor_steps):
+                        best_steps = donor_steps
+                    else:
+                        if j > 0 and config.min_energy_to_discharge > 0.0:
+                            upper_partial = min(headroom_steps, donor_steps - min_gc_steps)
+                        else:
+                            upper_partial = min(headroom_steps, donor_steps)
+                        if upper_partial >= 1:
+                            lo_s, hi_s = 1, upper_partial
+                            while lo_s <= hi_s:
+                                mid_s = (lo_s + hi_s) // 2
+                                if _is_valid_transfer(i, j, mid_s):
+                                    best_steps = mid_s
+                                    lo_s = mid_s + 1
+                                else:
+                                    hi_s = mid_s - 1
+
+                    if best_steps > 0:
+                        delta = round(best_steps * energy_step, 4)
+                        amounts_by_slot[i] = round(amounts_by_slot[i] + delta, 4)
+                        types_by_slot[i] = ACT_GRID_CHARGE
+                        amounts_by_slot[j] = round(amounts_by_slot[j] - delta, 4)
+                        if amounts_by_slot[j] <= 1e-6:
+                            amounts_by_slot[j] = 0.0
+                            types_by_slot[j] = ACT_SOL
+                        lo_u = min(i, j)
+                        hi_u = max(i, j)
+                        sim_u = start_usable_arr[lo_u]
+                        for k in range(lo_u, hi_u + 1):
+                            start_usable_arr[k] = sim_u
+                            if types_by_slot[k] in (ACT_GRID_CHARGE, ACT_PV_CHARGE):
+                                sim_u = min(usable_capacity, sim_u + amounts_by_slot[k])
+                            elif types_by_slot[k] in (ACT_DIS, ACT_SELF_CONSUME):
+                                sim_u = max(0.0, sim_u - amounts_by_slot[k])
+                        start_usable_arr[hi_u + 1] = sim_u
+                        transfers += 1
+                        moved = True
+                        break
+                if moved:
+                    break
+            if not moved:
+                break
+
+    return transfers
+
+
 
 def run_unified_dp(
     slots: list[dict[str, Any]],
@@ -1449,6 +1637,23 @@ def run_unified_dp(
                 _arb_pass_done=_arb_pass_done,
                 _planned_gc_buys=_planned_gc_buys,
             )
+
+    _rebalanced = _rebalance_grid_charge_sequence(
+        scaled_slots,
+        types_by_slot,
+        amounts_by_slot,
+        current_usable,
+        usable_capacity,
+        energy_step,
+        cvcc_multipliers,
+        remaining_hour_fraction,
+        config,
+    )
+    if _rebalanced:
+        _LOGGER.debug(
+            "EMS DP: Rebalanced %d GRID_CHARGE transfer(s) to prioritize cheaper slots.",
+            _rebalanced,
+        )
 
     # --- DEBUG: log full DP trajectory after backtracking ---
     _ACT_NAMES = {

@@ -2780,6 +2780,138 @@ class TestFixedTariffSupport(unittest.TestCase):
         self.assertTrue(all(0 <= h < 6 for h in chg_hours), f"Expected balancing charge in night hours 00-05, got {chg_hours}")
         self.assertEqual(chg_hours[:2], [0, 1], f"Expected balancing charge to start at 00:00, got {chg_hours}")
 
+    def test_grid_charge_rebalance_prioritizes_cheaper_earlier_slot(self):
+        """When 03:00 is cheapest, 02:00 (0.768) must still fill to max power before 04:00 (0.779)."""
+        cfg = DPConfig(
+            battery_capacity=30.0,
+            battery_min_soc=11.0,
+            battery_max_charge_power=12.0,
+            battery_max_discharge_power=8.5,
+            min_sell_price=0.10,
+            min_discharge_price=1.00,
+            min_arbitrage_profit=2.50,
+            min_energy_to_discharge=0.5,
+            eta_charge=0.93,
+            eta_discharge=0.93,
+        )
+        prices = [
+            0.910, 0.817, 0.768, 0.743, 0.779, 0.845,
+            1.440, 1.340, 1.270, 1.290, 1.290, 1.340,
+            1.290, 0.909, 0.991, 1.614, 1.600, 1.530,
+            1.480, 1.540, 1.540, 1.419, 1.245, 1.182,
+        ]
+        slots = [
+            {
+                "date": "2026-12-08",
+                "hour": h,
+                "buy_price": prices[h],
+                "sell_price": max(0.10, prices[h] - 0.60),
+                "pv_kwh": 0.0,
+                "consumption_kwh": 1.6 if h >= 6 else 1.0,
+                "ev_kwh": 0.0,
+                "planned_boiler_kwh": 0.0,
+            }
+            for h in range(24)
+        ]
+        chg, dis, pvc, sc, pim, summary = run_unified_dp(
+            slots=slots,
+            current_usable=0.0,
+            usable_capacity=26.6,
+            cycle_cost=0.05,
+            terminal_value_per_kwh=1.17,
+            min_end_usable=0.0,
+            config=cfg,
+        )
+        by_hour = {c["hour"]: c["planned_energy_kwh"] for c in chg}
+        self.assertGreaterEqual(by_hour.get(2, 0.0), 11.9, f"Expected 02:00 (~0.768) to charge near 12 kWh, got {by_hour}")
+        self.assertGreaterEqual(by_hour.get(3, 0.0), 11.9, f"Expected 03:00 (~0.743) to charge near 12 kWh, got {by_hour}")
+        self.assertLessEqual(by_hour.get(4, 0.0), 3.0, f"Expected 04:00 (~0.779) to only take remainder <= 3 kWh, got {by_hour}")
+
+    def test_rebalance_respects_override_and_min_energy_threshold(self):
+        """Rebalancer must not cross override slots or leave donor below min_energy_to_discharge."""
+        from custom_components.ems.dp_engine import (
+            ACT_GRID_CHARGE,
+            ACT_SOL,
+            _rebalance_grid_charge_sequence,
+        )
+
+        cfg = DPConfig(
+            battery_capacity=20.0,
+            battery_min_soc=10.0,
+            battery_max_charge_power=5.0,
+            battery_max_discharge_power=5.0,
+            min_sell_price=0.10,
+            min_discharge_price=1.00,
+            min_energy_to_discharge=0.5,
+        )
+        slots = [
+            {"date": "2026-12-08", "hour": 0, "buy_price": 0.60, "pv_kwh": 0.0, "consumption_kwh": 0.5, "override": False},
+            {"date": "2026-12-08", "hour": 1, "buy_price": 0.90, "pv_kwh": 0.0, "consumption_kwh": 0.5, "override": True},
+            {"date": "2026-12-08", "hour": 2, "buy_price": 0.70, "pv_kwh": 0.0, "consumption_kwh": 0.5, "override": False},
+            {"date": "2026-12-08", "hour": 3, "buy_price": 0.80, "pv_kwh": 0.0, "consumption_kwh": 0.5, "override": False},
+        ]
+        types = [ACT_SOL, ACT_GRID_CHARGE, ACT_GRID_CHARGE, ACT_GRID_CHARGE]
+        amounts = [0.0, 2.0, 4.7, 0.8]
+        cvcc = [1.0] * 181
+
+        moved = _rebalance_grid_charge_sequence(
+            scaled_slots=slots,
+            types_by_slot=types,
+            amounts_by_slot=amounts,
+            current_usable=0.0,
+            usable_capacity=18.0,
+            energy_step=0.1,
+            cvcc_multipliers=cvcc,
+            remaining_hour_fraction=1.0,
+            config=cfg,
+        )
+        self.assertEqual(moved, 1)
+        self.assertAlmostEqual(amounts[0], 0.0, places=4)
+        self.assertAlmostEqual(amounts[1], 2.0, places=4)
+        self.assertAlmostEqual(amounts[2], 5.0, places=4)
+        self.assertAlmostEqual(amounts[3], 0.5, places=4)
+
+    def test_rebalance_respects_cvcc_limit_on_intermediate_slot(self):
+        """Rebalancer must not push an intermediate slot above its CVCC charge limit at higher SOC."""
+        from custom_components.ems.dp_engine import (
+            ACT_GRID_CHARGE,
+            _rebalance_grid_charge_sequence,
+            get_cvcc_charge_multiplier,
+        )
+
+        cfg = DPConfig(
+            battery_capacity=10.0,
+            battery_min_soc=0.0,
+            battery_max_charge_power=2.0,
+            battery_max_discharge_power=2.0,
+            min_sell_price=0.10,
+            min_discharge_price=1.00,
+            min_energy_to_discharge=0.5,
+        )
+        slots = [
+            {"date": "2026-12-08", "hour": 2, "buy_price": 0.70, "pv_kwh": 0.0, "consumption_kwh": 0.5},
+            {"date": "2026-12-08", "hour": 3, "buy_price": 0.65, "pv_kwh": 0.0, "consumption_kwh": 0.5},
+            {"date": "2026-12-08", "hour": 4, "buy_price": 0.80, "pv_kwh": 0.0, "consumption_kwh": 0.5},
+        ]
+        types = [ACT_GRID_CHARGE, ACT_GRID_CHARGE, ACT_GRID_CHARGE]
+        amounts = [0.5, 1.9, 1.0]
+        cvcc = [get_cvcc_charge_multiplier(min(100.0, (i * 0.1) / 10.0 * 100.0)) for i in range(101)]
+
+        _rebalance_grid_charge_sequence(
+            scaled_slots=slots,
+            types_by_slot=types,
+            amounts_by_slot=amounts,
+            current_usable=7.5,
+            usable_capacity=10.0,
+            energy_step=0.1,
+            cvcc_multipliers=cvcc,
+            remaining_hour_fraction=1.0,
+            config=cfg,
+        )
+        u_after_2 = 7.5 + amounts[0]
+        max_pwr_3 = cfg.battery_max_charge_power * get_cvcc_charge_multiplier(u_after_2 / 10.0 * 100.0)
+        self.assertLessEqual(amounts[1], max_pwr_3 + 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()
