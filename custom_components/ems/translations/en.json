@@ -83,6 +83,7 @@
           "bat_cur_power_entity": "Battery current power sensor (entity)",
           "bat_soc_entity": "Battery State of Charge (SOC) sensor (entity)",
           "bat_voltage": "Battery voltage sensor (entity)",
+          "bat_max_charge_current_entity": "BMS max charge current sensor (CCL, optional)",
           "bat_charge_today_entity": "Today battery charge sensor (entity)",
           "bat_discharge_today_entity": "Today battery discharge sensor (entity)",
           "inverter_losses_today_entity": "Today inverter losses sensor (entity, optional)",

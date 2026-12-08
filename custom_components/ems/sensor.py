@@ -74,6 +74,7 @@ from .const import (
     CONF_BAT_PRICE,
     CONF_BAT_CYCLES,
     CONF_BAT_CAPACITY_ENTITY,
+    CONF_BAT_MAX_CHARGE_CURRENT_ENTITY,
     CONF_BAT_CAPACITY_FALLBACK,
     CONF_BAT_MAX_CHARGE_POWER,
     CONF_BAT_MAX_DISCHARGE_POWER,
@@ -125,7 +126,7 @@ from .const import (
     STANDBY_LOSSES_PRESETS,
 )
 from .utils import ems_log, calculate_battery_degradation, parse_price_sensor, map_dp_to_physical, map_override_to_physical
-from .dp_engine import run_unified_dp, DPConfig, get_cvcc_charge_multiplier
+from .dp_engine import run_unified_dp, DPConfig, get_cvcc_charge_multiplier, compute_top_off_power_w
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -3800,6 +3801,7 @@ class EmsSchedulerSensor(SensorEntity):
             bat_capacity_entity_id = None
         bat_soc_entity_id = options.get(CONF_BAT_SOC_ENTITY, config.get(CONF_BAT_SOC_ENTITY))
         bat_voltage_entity_id = options.get(CONF_BAT_VOLTAGE, config.get(CONF_BAT_VOLTAGE))
+        bms_ccl_entity_id = options.get(CONF_BAT_MAX_CHARGE_CURRENT_ENTITY, config.get(CONF_BAT_MAX_CHARGE_CURRENT_ENTITY))
         min_bat_soc_evening = float(getattr(storage, "min_bat_soc_evening", 15.0))
         min_bat_soc_morning = float(getattr(storage, "min_bat_soc_morning", 15.0))
         base_min_soc = min(min_bat_soc_evening, min_bat_soc_morning)
@@ -3868,6 +3870,18 @@ class EmsSchedulerSensor(SensorEntity):
                 except (ValueError, TypeError):
                     pass
         safe_voltage = voltage if voltage > 0.0 else 51.2
+
+        # Optional live BMS max charge current (CCL) in Amps -> Watt cap for top-off
+        bms_ccl_max_w: float | None = None
+        if bms_ccl_entity_id:
+            ccl_state = self.hass.states.get(bms_ccl_entity_id)
+            if ccl_state and ccl_state.state not in (None, "unknown", "unavailable"):
+                try:
+                    ccl_a = float(ccl_state.state)
+                    if ccl_a > 0.0:
+                        bms_ccl_max_w = ccl_a * safe_voltage
+                except (ValueError, TypeError):
+                    pass
 
         # Simulate SOC, power and current progression over the plan
         usable_capacity = capacity * (1 - base_min_soc / 100)
@@ -3960,7 +3974,11 @@ class EmsSchedulerSensor(SensorEntity):
                 # 3x power headroom for small grid charge (<1.0 kWh) to prevent battery sag and absorb home surges from grid
                 if is_top_off:
                     base_power_w = energy_for_power * (3000.0 if energy_for_power < 1.0 else 1000.0)
-                    power_w = min(bat_max_charge_power, max(3500.0, base_power_w))
+                    power_w = compute_top_off_power_w(
+                        base_power_w,
+                        bat_max_charge_power,
+                        bms_ccl_max_w if slot_idx == 0 else None,
+                    )
                 elif action == "grid_charge" and 0.0 < energy_for_power < 1.0:
                     power_w = min(bat_max_charge_power, max(600.0, energy_for_power * 3000.0))
                 else:
@@ -4041,10 +4059,18 @@ class EmsSchedulerSensor(SensorEntity):
                             eff_chg = live_eta_charge if live_eta_charge > 0 else 1.0
                             req_p_w = (soc_gap / 100.0 * safe_capacity) / (rem_fraction * eff_chg) * 1000.0
 
-                            # Top-off (>=90% -> >=99%) enforces >=3500W (up to bat_max_charge_power) so YamBMS Auto CVL handles taper
-                            min_power_w = min(bat_max_charge_power, 3500.0) if is_top_off else 600.0
-                            max_power_w = bat_max_charge_power if is_top_off else bat_max_charge_power * cvcc_m
-                            p_w = round(min(max_power_w, max(min_power_w, req_p_w)), 1)
+                            # Top-off (>=90% -> >=99%) enforces >=3500W (or live BMS CCL cap if configured) so YamBMS Auto CVL handles taper
+                            if is_top_off:
+                                p_w = round(
+                                    compute_top_off_power_w(
+                                        req_p_w,
+                                        bat_max_charge_power,
+                                        bms_ccl_max_w if slot_idx == 0 else None,
+                                    ),
+                                    1,
+                                )
+                            else:
+                                p_w = round(min(bat_max_charge_power * cvcc_m, max(600.0, req_p_w)), 1)
                             slot_data["power_w"] = p_w
                             slot_data["current_a"] = round(p_w / safe_voltage, 1)
                             slot_data["target_soc"] = _target_soc

@@ -101,6 +101,26 @@ def hours_from_now(price_entry: dict) -> float:
         return 0
 
 
+def compute_top_off_power_w(
+    requested_w: float,
+    bat_max_charge_power: float,
+    bms_ccl_max_w: float | None = None,
+    min_floor_w: float = 3500.0,
+) -> float:
+    """Compute top-off (>=90% -> >=99%) charge power in Watts.
+
+    If a live BMS charge current limit (CCL) power cap is available, cap at
+    min(bat_max_charge_power, bms_ccl_max_w) and scale the minimum floor down
+    to that cap so BMS balancing taper is respected without forcing 3500 W."""
+    effective_max_w = (
+        min(bat_max_charge_power, bms_ccl_max_w)
+        if bms_ccl_max_w is not None and bms_ccl_max_w > 0.0
+        else bat_max_charge_power
+    )
+    effective_min_w = min(effective_max_w, min_floor_w)
+    return min(effective_max_w, max(effective_min_w, requested_w))
+
+
 def get_cvcc_charge_multiplier(soc: float) -> float:
     """Calculate the charge power multiplier based on CVCC battery characteristics."""
     if soc < 84.0:

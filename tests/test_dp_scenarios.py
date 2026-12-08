@@ -2912,6 +2912,23 @@ class TestFixedTariffSupport(unittest.TestCase):
         max_pwr_3 = cfg.battery_max_charge_power * get_cvcc_charge_multiplier(u_after_2 / 10.0 * 100.0)
         self.assertLessEqual(amounts[1], max_pwr_3 + 1e-6)
 
+    def test_compute_top_off_power_w_with_and_without_bms_ccl(self):
+        """Top-off power respects live BMS CCL cap (including balancing taper) and falls back cleanly."""
+        from custom_components.ems.dp_engine import compute_top_off_power_w
+
+        # No BMS CCL configured -> enforces 3500W floor up to bat_max_charge_power
+        self.assertEqual(compute_top_off_power_w(1200.0, 12000.0, None), 3500.0)
+        self.assertEqual(compute_top_off_power_w(5000.0, 12000.0, None), 5000.0)
+        self.assertEqual(compute_top_off_power_w(1200.0, 3000.0, None), 3000.0)
+
+        # Live BMS CCL = 68A * 55.2V = 3753.6W -> caps at 3753.6W instead of 12000W
+        self.assertAlmostEqual(compute_top_off_power_w(6000.0, 12000.0, 3753.6), 3753.6)
+        self.assertAlmostEqual(compute_top_off_power_w(1200.0, 12000.0, 3753.6), 3500.0)
+
+        # Live BMS CCL tapered to 15A * 55.2V = 828W during balancing -> does not force 3500W
+        self.assertAlmostEqual(compute_top_off_power_w(500.0, 12000.0, 828.0), 828.0)
+        self.assertAlmostEqual(compute_top_off_power_w(4000.0, 12000.0, 828.0), 828.0)
+
 
 if __name__ == "__main__":
     unittest.main()

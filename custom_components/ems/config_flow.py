@@ -77,6 +77,7 @@ from .const import (
     CONF_BAT_CUR_POWER_ENTITY,
     CONF_BAT_SOC_ENTITY,
     CONF_BAT_VOLTAGE,
+    CONF_BAT_MAX_CHARGE_CURRENT_ENTITY,
     CONF_BAT_CHARGE_TODAY_ENTITY,
     CONF_BAT_DISCHARGE_TODAY_ENTITY,
     CONF_INVERTER_LOSSES_TODAY_ENTITY,
@@ -719,6 +720,15 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
             schema_dict[vol.Optional(CONF_BAT_VOLTAGE)] = selector.EntitySelector(
                 selector.EntitySelectorConfig(domain="sensor")
             )
+
+        # 5b. BMS Max Charge Current (CCL, entity) - Optional
+        val_bms_ccl = get_value(CONF_BAT_MAX_CHARGE_CURRENT_ENTITY)
+        schema_dict[
+            vol.Optional(
+                CONF_BAT_MAX_CHARGE_CURRENT_ENTITY,
+                description={"suggested_value": val_bms_ccl} if val_bms_ccl else {},
+            )
+        ] = selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor"))
 
         # 6. Bat Charge Today (entity) - Optional
         val_chg_today = get_value(CONF_BAT_CHARGE_TODAY_ENTITY)
