@@ -2852,7 +2852,7 @@ class EmsDpSensor(SensorEntity):
 
             cur_buy_now = buy_prices_today[now.hour] if now.hour < len(buy_prices_today) else None
             if storage.update_grid_charge_price(
-                is_grid_charging_now=(self._state == "charge"),
+                is_grid_charging_now=(self._state == "grid_charge"),
                 current_buy_price=cur_buy_now,
                 current_soc=effective_soc,
                 min_soc=min_bat_soc,

@@ -2929,6 +2929,45 @@ class TestFixedTariffSupport(unittest.TestCase):
         self.assertAlmostEqual(compute_top_off_power_w(500.0, 12000.0, 828.0), 828.0)
         self.assertAlmostEqual(compute_top_off_power_w(4000.0, 12000.0, 828.0), 828.0)
 
+    def test_prior_grid_charge_buy_price_blocks_low_spread_discharge(self):
+        """With prior_grid_charge_buy_price=0.743 and min_arbitrage_profit=3.0, sell=3.137 must not DISCHARGE."""
+        cfg = DPConfig(
+            battery_capacity=30.0,
+            battery_min_soc=10.0,
+            battery_max_charge_power=12.0,
+            battery_max_discharge_power=8.5,
+            min_sell_price=0.04,
+            min_discharge_price=1.80,
+            min_arbitrage_profit=3.00,
+            min_energy_to_discharge=0.5,
+            eta_charge=0.93,
+            eta_discharge=0.93,
+            prior_grid_charge_buy_price=0.743,
+        )
+        slots = [
+            {
+                "date": "2026-12-09",
+                "hour": h,
+                "buy_price": 3.767 if h == 17 else 2.20,
+                "sell_price": 3.137 if h == 17 else 1.50,
+                "pv_kwh": 0.0,
+                "consumption_kwh": 1.0,
+                "ev_kwh": 0.0,
+                "planned_boiler_kwh": 0.0,
+            }
+            for h in range(24)
+        ]
+        chg, dis, pvc, sc, pim, summary = run_unified_dp(
+            slots=slots,
+            current_usable=26.0,
+            usable_capacity=27.0,
+            cycle_cost=0.05,
+            terminal_value_per_kwh=1.15,
+            min_end_usable=0.0,
+            config=cfg,
+        )
+        self.assertEqual(dis, [], f"Expected DISCHARGE to be blocked when spread < 3.0, got {dis}")
+
 
 if __name__ == "__main__":
     unittest.main()
