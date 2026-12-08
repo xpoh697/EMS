@@ -3942,11 +3942,26 @@ class EmsSchedulerSensor(SensorEntity):
                     energy_for_power = energy
 
             if action in ("grid_charge", "pv_charge"):
+                slot_start_soc = (
+                    soc
+                    if (slot_idx == 0 and soc is not None)
+                    else max(0.0, min(100.0, (current_physical_kwh / safe_capacity) * 100.0))
+                )
                 end_usable = min(usable_capacity, usable_energy + energy)
                 current_physical_kwh = min(safe_capacity, current_physical_kwh + energy)
+                slot_end_soc = max(0.0, min(100.0, (current_physical_kwh / safe_capacity) * 100.0))
                 energy_for_power = min(energy_for_power, bat_max_charge_power / 1000.0)
+                is_top_off = (
+                    action == "grid_charge"
+                    and energy_for_power > 0.0
+                    and slot_start_soc >= 90.0
+                    and slot_end_soc >= 99.0
+                )
                 # 3x power headroom for small grid charge (<1.0 kWh) to prevent battery sag and absorb home surges from grid
-                if action == "grid_charge" and 0.0 < energy_for_power < 1.0:
+                if is_top_off:
+                    base_power_w = energy_for_power * (3000.0 if energy_for_power < 1.0 else 1000.0)
+                    power_w = min(bat_max_charge_power, max(3500.0, base_power_w))
+                elif action == "grid_charge" and 0.0 < energy_for_power < 1.0:
                     power_w = min(bat_max_charge_power, max(600.0, energy_for_power * 3000.0))
                 else:
                     power_w = min(bat_max_charge_power, energy_for_power * 1000.0)
@@ -4018,6 +4033,7 @@ class EmsSchedulerSensor(SensorEntity):
                             slot_data["action"] = "grid_charge"
                             slot_data["physical_mode"] = "buy"
                             cvcc_m = get_cvcc_charge_multiplier(slot_soc)
+                            is_top_off = (_target_soc >= 99.0 and slot_soc >= 90.0)
 
                             # Required power to reach _target_soc over remaining time
                             rem_fraction = remaining_hour_fraction if (slot_idx == 0 and remaining_hour_fraction > 0) else 1.0
@@ -4025,8 +4041,10 @@ class EmsSchedulerSensor(SensorEntity):
                             eff_chg = live_eta_charge if live_eta_charge > 0 else 1.0
                             req_p_w = (soc_gap / 100.0 * safe_capacity) / (rem_fraction * eff_chg) * 1000.0
 
-                            # Max power with CVCC if req_p_w exceeds max, else proportional smooth rate (floor 600W)
-                            p_w = round(min(bat_max_charge_power * cvcc_m, max(600.0, req_p_w)), 1)
+                            # Top-off (>=90% -> >=99%) enforces >=3500W (up to bat_max_charge_power) so YamBMS Auto CVL handles taper
+                            min_power_w = min(bat_max_charge_power, 3500.0) if is_top_off else 600.0
+                            max_power_w = bat_max_charge_power if is_top_off else bat_max_charge_power * cvcc_m
+                            p_w = round(min(max_power_w, max(min_power_w, req_p_w)), 1)
                             slot_data["power_w"] = p_w
                             slot_data["current_a"] = round(p_w / safe_voltage, 1)
                             slot_data["target_soc"] = _target_soc
