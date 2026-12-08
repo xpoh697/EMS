@@ -2968,6 +2968,62 @@ class TestFixedTariffSupport(unittest.TestCase):
         )
         self.assertEqual(dis, [], f"Expected DISCHARGE to be blocked when spread < 3.0, got {dis}")
 
+    def test_night_gc_cap_accounts_for_eta_discharge_so_evening_self_consumes(self):
+        """sum_day_home_def must divide by eta_discharge so 21:00 (1.419) can self-consume and recharge at 02:00 (1.033)."""
+        cfg = DPConfig(
+            battery_capacity=30.0,
+            battery_min_soc=10.0,
+            battery_max_charge_power=12.0,
+            battery_max_discharge_power=8.5,
+            min_sell_price=0.04,
+            min_discharge_price=1.80,
+            min_arbitrage_profit=3.00,
+            min_energy_to_discharge=0.5,
+            eta_charge=0.9284,
+            eta_discharge=0.9284,
+        )
+        # 21:00 today (buy=1.419), 22..23 today (1.245, 1.182), 00..05 tomorrow (1.033..1.088), 06..22 tomorrow (1.77..3.77, 22h=1.420)
+        slots = [
+            {"date": "2026-12-08", "hour": 21, "buy_price": 1.419, "sell_price": 0.788, "pv_kwh": 0.0, "consumption_kwh": 1.06, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0},
+            {"date": "2026-12-08", "hour": 22, "buy_price": 1.245, "sell_price": 1.046, "pv_kwh": 0.0, "consumption_kwh": 1.00, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0},
+            {"date": "2026-12-08", "hour": 23, "buy_price": 1.182, "sell_price": 0.982, "pv_kwh": 0.0, "consumption_kwh": 1.20, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0},
+            {"date": "2026-12-09", "hour": 0, "buy_price": 1.088, "sell_price": 0.888, "pv_kwh": 0.0, "consumption_kwh": 1.07, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0},
+            {"date": "2026-12-09", "hour": 1, "buy_price": 1.073, "sell_price": 0.873, "pv_kwh": 0.0, "consumption_kwh": 0.80, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0},
+            {"date": "2026-12-09", "hour": 2, "buy_price": 1.033, "sell_price": 0.833, "pv_kwh": 0.0, "consumption_kwh": 0.83, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0},
+            {"date": "2026-12-09", "hour": 3, "buy_price": 1.036, "sell_price": 0.836, "pv_kwh": 0.0, "consumption_kwh": 1.04, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0},
+            {"date": "2026-12-09", "hour": 4, "buy_price": 1.049, "sell_price": 0.849, "pv_kwh": 0.0, "consumption_kwh": 1.18, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0},
+            {"date": "2026-12-09", "hour": 5, "buy_price": 1.039, "sell_price": 0.839, "pv_kwh": 0.0, "consumption_kwh": 0.97, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0},
+        ]
+        tmr_prices = [1.771, 2.312, 2.380, 2.328, 2.223, 2.176, 2.400, 2.583, 2.678, 3.297, 3.580, 3.767, 3.294, 3.373, 2.992, 2.203, 1.420]
+        tmr_cons = [1.11, 1.21, 0.87, 0.91, 1.15, 0.89, 0.82, 0.82, 0.99, 0.90, 1.00, 0.98, 1.25, 1.96, 1.53, 1.08, 1.02]
+        for idx, (bp, c) in enumerate(zip(tmr_prices, tmr_cons)):
+            slots.append({
+                "date": "2026-12-09",
+                "hour": 6 + idx,
+                "buy_price": bp,
+                "sell_price": max(0.10, bp - 0.60),
+                "pv_kwh": 0.0,
+                "consumption_kwh": c,
+                "ev_kwh": 0.0,
+                "planned_boiler_kwh": 0.0,
+            })
+        slots.append({"date": "2026-12-09", "hour": 23, "buy_price": 1.185, "sell_price": 0.985, "pv_kwh": 0.0, "consumption_kwh": 1.21, "ev_kwh": 0.0, "planned_boiler_kwh": 0.0})
+
+        # Start at 21:00 with exactly enough DC energy for tomorrow 06..22 (~19.4 kWh)
+        chg, dis, pvc, sc, pim, summary = run_unified_dp(
+            slots=slots,
+            current_usable=19.4,
+            usable_capacity=27.0,
+            cycle_cost=0.125,
+            terminal_value_per_kwh=1.1579,
+            min_end_usable=0.0,
+            config=cfg,
+        )
+        sc_21 = [s for s in sc if s["date"] == "2026-12-08" and s["hour"] == 21]
+        gc_02 = [c for c in chg if c["date"] == "2026-12-09" and c["hour"] == 2]
+        self.assertTrue(sc_21, f"Expected 2026-12-08 21:00 to self_consume, got sc={[ (s['date'], s['hour']) for s in sc ]}")
+        self.assertTrue(gc_02, f"Expected 2026-12-09 02:00 to grid_charge, got chg={chg}")
+
 
 if __name__ == "__main__":
     unittest.main()

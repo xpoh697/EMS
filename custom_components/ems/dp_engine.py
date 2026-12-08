@@ -348,7 +348,11 @@ def _compute_arbitrage_gc_cap(
                     if f_pv > f_cons:
                         sum_pv_ahead += (f_pv - f_cons)
                     elif f_buy > eff_stored_cost:
-                        sum_day_home_def += (f_cons - f_pv)
+                        sum_day_home_def += (
+                            (f_cons - f_pv) / config.eta_discharge
+                            if config.eta_discharge > 0.0
+                            else (f_cons - f_pv)
+                        )
                 reserve_needed = (
                     float(min_end_usable or 0.0)
                     if (sum_day_home_def > 0.0 or buy_price <= 0.0)
