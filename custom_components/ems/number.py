@@ -37,6 +37,7 @@ async def async_setup_entry(
         EmsPriceStatsDaysNumber(entry.entry_id, entry.title, storage),
         EmsStorageTargetSocNumber(entry.entry_id, entry.title, storage),
         EmsBalancingIntervalDaysNumber(entry.entry_id, entry.title, storage),
+        EmsApplianceCycleHoursNumber(entry.entry_id, entry.title, storage),
     ])
 
 
@@ -507,6 +508,7 @@ class _EmsStorageNumber(NumberEntity):
     _storage_field: str = ""
     _default_value: float = 0.0
     _is_int: bool = False
+    _event_name: str = "ems_schedule_updated"
 
     def __init__(self, entry_id: str, device_name: str, storage: Any) -> None:
         """Initialize the number entity."""
@@ -537,7 +539,7 @@ class _EmsStorageNumber(NumberEntity):
         setattr(self._storage, self._storage_field, int(round(clamped)) if self._is_int else float(clamped))
         await self._storage.async_save()
         self.async_write_ha_state()
-        self.hass.bus.async_fire("ems_schedule_updated")
+        self.hass.bus.async_fire(self._event_name)
 
 
 class EmsPrechargeMinSavingNumber(_EmsStorageNumber):
@@ -630,3 +632,22 @@ class EmsBalancingIntervalDaysNumber(_EmsStorageNumber):
         self._attr_name = "Balancing Interval"
         self._attr_unique_id = f"{entry_id}_balancing_interval_days"
         self.entity_id = "number.ems_balancing_interval_days"
+
+
+class EmsApplianceCycleHoursNumber(_EmsStorageNumber):
+    """Cycle duration (hours) for finding the optimal appliance start window."""
+
+    _attr_native_min_value = 0.5
+    _attr_native_max_value = 6.0
+    _attr_native_step = 0.5
+    _attr_icon = "mdi:timer-cog-outline"
+    _attr_native_unit_of_measurement = "h"
+    _storage_field = "appliance_cycle_hours"
+    _default_value = 2.0
+    _event_name = "ems_appliance_cycle_updated"
+
+    def __init__(self, entry_id: str, device_name: str, storage: Any) -> None:
+        super().__init__(entry_id, device_name, storage)
+        self._attr_name = "Appliance cycle duration"
+        self._attr_unique_id = f"{entry_id}_appliance_cycle_hours"
+        self.entity_id = "number.ems_appliance_cycle_hours"

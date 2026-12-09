@@ -2004,3 +2004,164 @@ def run_unified_dp(
         "expected_trajectory": expected_trajectory,
         "last_sell_hour_by_date": _lsh,
     }
+
+
+def find_best_appliance_window(
+    schedule: list[dict[str, Any]] | None,
+    cycle_hours: float = 2.0,
+    now_minute: int = 0,
+) -> dict[str, Any]:
+    """Find the cheapest contiguous window of `cycle_hours` in DP schedule."""
+    from datetime import datetime, timedelta
+
+    dur = max(0.5, min(6.0, float(cycle_hours or 2.0)))
+    if not schedule:
+        return {
+            "state": "Нет данных",
+            "cycle_hours": dur,
+            "start_time": None,
+            "end_time": None,
+            "start_hour": None,
+            "delay_hours": None,
+            "avg_price": None,
+            "current_price": None,
+            "savings_pct": 0.0,
+            "reason": "Нет расписания",
+            "top_windows": [],
+        }
+
+    def _slot_cost_and_tag(s: dict[str, Any]) -> tuple[float, str]:
+        buy_p = float(s.get("buy_price", 0.0) or 0.0)
+        sell_p = float(s.get("sell_price", 0.0) or 0.0)
+        pv_kwh = float(s.get("pv_kwh", 0.0) or 0.0)
+        cons_kwh = float(s.get("consumption_kwh", 0.0) or 0.0)
+        curtailed = float(s.get("curtailed_pv_kwh", 0.0) or 0.0)
+        act = str(s.get("action", "") or "")
+        exp_soc = float(s.get("expected_soc", 0.0) or 0.0)
+
+        if curtailed > 0.2:
+            return 0.0, "curtailed"
+        if (pv_kwh - cons_kwh) >= 0.8 and (exp_soc >= 85.0 or act == "pv_charge"):
+            return max(0.0, sell_p), "solar"
+        if act == "discharge":
+            return buy_p + 5.0, "discharge"
+        return buy_p, ("negative" if buy_p <= 0.0 else "grid")
+
+    slot_infos = [_slot_cost_and_tag(s) for s in schedule]
+    n = len(schedule)
+    rem_0 = max(0.1, (60 - max(0, min(59, int(now_minute)))) / 60.0)
+
+    candidates: list[dict[str, Any]] = []
+    for k in range(n):
+        need = dur
+        idx = k
+        weighted_cost = 0.0
+        weighted_buy = 0.0
+        tag_weights: dict[str, float] = {}
+        while need > 1e-6 and idx < n:
+            avail = rem_0 if idx == 0 and k == 0 else 1.0
+            take = min(need, avail)
+            c_idx, tag_idx = slot_infos[idx]
+            weighted_cost += take * c_idx
+            weighted_buy += take * float(schedule[idx].get("buy_price", 0.0) or 0.0)
+            tag_weights[tag_idx] = tag_weights.get(tag_idx, 0.0) + take
+            need -= take
+            idx += 1
+
+        if need > 1e-6:
+            continue
+
+        avg_cost = weighted_cost / dur
+        avg_buy = weighted_buy / dur
+        s0 = schedule[k]
+        s_date = str(s0.get("date", ""))
+        s_hour = int(s0.get("hour", 0))
+        start_min = int(now_minute) if k == 0 else 0
+        try:
+            base_dt = datetime.strptime(s_date, "%Y-%m-%d") + timedelta(hours=s_hour, minutes=start_min)
+            end_dt = base_dt + timedelta(minutes=int(round(dur * 60)))
+            start_str = base_dt.strftime("%Y-%m-%d %H:%M")
+            end_str = end_dt.strftime("%Y-%m-%d %H:%M")
+            end_hhmm = end_dt.strftime("%H:%M")
+        except (ValueError, TypeError):
+            start_str = f"{s_date} {s_hour:02d}:{start_min:02d}"
+            end_str = ""
+            end_hhmm = ""
+
+        dom_tag = max(tag_weights.items(), key=lambda kv: kv[1])[0] if tag_weights else "grid"
+        if dom_tag == "curtailed":
+            reason = "Излишек солнца"
+        elif dom_tag == "solar":
+            reason = "Солнце"
+        elif avg_cost <= 0.0:
+            reason = "Отрицательный тариф"
+        elif k == 0:
+            reason = "Сейчас оптимально"
+        else:
+            reason = "Дешёвый тариф"
+
+        candidates.append({
+            "k": k,
+            "score": avg_cost + 1e-4 * k,
+            "avg_cost": round(avg_cost, 3),
+            "avg_buy": round(avg_buy, 3),
+            "start_hour": s_hour,
+            "start_time": start_str,
+            "end_time": end_str,
+            "end_hhmm": end_hhmm,
+            "delay_hours": k,
+            "reason": reason,
+        })
+
+    if not candidates:
+        return {
+            "state": "Недостаточно прогноза",
+            "cycle_hours": dur,
+            "start_time": None,
+            "end_time": None,
+            "start_hour": None,
+            "delay_hours": None,
+            "avg_price": None,
+            "current_price": None,
+            "savings_pct": 0.0,
+            "reason": "Горизонт короче длительности цикла",
+            "top_windows": [],
+        }
+
+    current_cost = candidates[0]["avg_cost"]
+    ranked = sorted(candidates, key=lambda c: c["score"])
+    best = ranked[0]
+
+    if best["delay_hours"] == 0:
+        state_str = f"Сейчас (до {best['end_hhmm']})" if best["end_hhmm"] else "Сейчас"
+    else:
+        state_str = f"В {best['start_hour']:02d}:00 (через {best['delay_hours']} ч)"
+
+    savings_pct = (
+        round(max(0.0, (current_cost - best["avg_cost"]) / current_cost * 100.0), 1)
+        if current_cost > 0.0
+        else 0.0
+    )
+
+    return {
+        "state": state_str,
+        "cycle_hours": dur,
+        "start_time": best["start_time"],
+        "end_time": best["end_time"],
+        "start_hour": best["start_hour"],
+        "delay_hours": best["delay_hours"],
+        "avg_price": best["avg_cost"],
+        "current_price": current_cost,
+        "savings_pct": savings_pct,
+        "reason": best["reason"],
+        "top_windows": [
+            {
+                "start_time": c["start_time"],
+                "end_time": c["end_time"],
+                "delay_hours": c["delay_hours"],
+                "avg_price": c["avg_cost"],
+                "reason": c["reason"],
+            }
+            for c in ranked[:3]
+        ],
+    }

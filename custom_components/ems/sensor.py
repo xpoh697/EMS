@@ -126,7 +126,7 @@ from .const import (
     STANDBY_LOSSES_PRESETS,
 )
 from .utils import ems_log, calculate_battery_degradation, parse_price_sensor, map_dp_to_physical, map_override_to_physical
-from .dp_engine import run_unified_dp, DPConfig, get_cvcc_charge_multiplier, compute_top_off_power_w
+from .dp_engine import run_unified_dp, DPConfig, get_cvcc_charge_multiplier, compute_top_off_power_w, find_best_appliance_window
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -890,6 +890,13 @@ async def async_setup_entry(
         entry.title,
     )
     entities.append(max_daily_profit_sensor)
+
+    appliance_best_time_sensor = EmsApplianceBestTimeSensor(
+        entry.entry_id,
+        entry.title,
+        entry,
+    )
+    entities.append(appliance_best_time_sensor)
 
     if entities:
         async_add_entities(entities)
@@ -8048,4 +8055,92 @@ class EmsDaysSinceLastBalancingSensor(SensorEntity):
             "winter_preservation_enabled": winter_enabled,
         }
         if write_state and self.hass is not None:
+            self.async_write_ha_state()
+
+
+class EmsApplianceBestTimeSensor(SensorEntity):
+    """EMS sensor showing optimal start time for a household appliance cycle."""
+
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:washing-machine"
+
+    def __init__(self, entry_id: str, device_name: str, entry: ConfigEntry) -> None:
+        """Initialize the appliance best time sensor."""
+        self._entry_id = entry_id
+        self._device_name = device_name
+        self._entry = entry
+        self._attr_name = "Appliance best start time"
+        self._attr_unique_id = f"{entry_id}_appliance_best_time"
+        self.entity_id = "sensor.ems_appliance_best_time"
+        self._state: str = "Нет данных"
+        self._attrs: dict[str, Any] = {}
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return device registry information."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._entry_id)},
+            name=self._device_name,
+            manufacturer="Energy Trader System",
+            model="EMS Controller",
+            sw_version=VERSION,
+        )
+
+    @property
+    def native_value(self) -> str:
+        """Return the optimal start recommendation."""
+        return self._state
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return detailed window attributes."""
+        return self._attrs
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to DP sensor updates and cycle duration changes."""
+        await super().async_added_to_hass()
+
+        @callback
+        def _handle_dp_update(event) -> None:
+            self._recompute(write_state=True)
+
+        @callback
+        def _handle_cycle_update(event) -> None:
+            self._recompute(write_state=True)
+
+        self.async_on_remove(
+            async_track_state_change_event(self.hass, ["sensor.dp"], _handle_dp_update)
+        )
+        self.async_on_remove(
+            self.hass.bus.async_listen("ems_appliance_cycle_updated", _handle_cycle_update)
+        )
+        self._recompute(write_state=False)
+
+    def _recompute(self, write_state: bool = True) -> None:
+        """Recompute best appliance start window from sensor.dp schedule."""
+        if self.hass is None:
+            return
+        entry_bus = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {})
+        storage = entry_bus.get("storage")
+        cycle_hours = float(getattr(storage, "appliance_cycle_hours", 2.0)) if storage else 2.0
+
+        dp_state = self.hass.states.get("sensor.dp")
+        schedule = dp_state.attributes.get("schedule", []) if dp_state else []
+        now = dt_util.now()
+        res = find_best_appliance_window(schedule, cycle_hours=cycle_hours, now_minute=now.minute)
+
+        self._state = res["state"]
+        self._attrs = {
+            "cycle_hours": res["cycle_hours"],
+            "start_time": res["start_time"],
+            "end_time": res["end_time"],
+            "start_hour": res["start_hour"],
+            "delay_hours": res["delay_hours"],
+            "avg_price": res["avg_price"],
+            "current_price": res["current_price"],
+            "savings_pct": res["savings_pct"],
+            "reason": res["reason"],
+            "top_windows": res["top_windows"],
+        }
+        if write_state:
             self.async_write_ha_state()

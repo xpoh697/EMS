@@ -3024,6 +3024,42 @@ class TestFixedTariffSupport(unittest.TestCase):
         self.assertTrue(sc_21, f"Expected 2026-12-08 21:00 to self_consume, got sc={[ (s['date'], s['hour']) for s in sc ]}")
         self.assertTrue(gc_02, f"Expected 2026-12-09 02:00 to grid_charge, got chg={chg}")
 
+    def test_find_best_appliance_window_adapts_to_cycle_duration(self):
+        """Changing cycle_hours shifts the optimal window when a short dip is followed by a spike."""
+        from custom_components.ems.dp_engine import find_best_appliance_window
+
+        # 20:00..21:00 is very cheap for 2h (0.50, 0.50), then 22..23 spike (2.50, 2.50),
+        # while 01..04 is steadily cheap for 4h (0.70, 0.70, 0.70, 0.70).
+        schedule = [
+            {"date": "2026-12-09", "hour": 20, "buy_price": 0.50, "sell_price": 0.30, "pv_kwh": 0.0, "consumption_kwh": 0.8, "curtailed_pv_kwh": 0.0, "action": "idle", "expected_soc": 50.0},
+            {"date": "2026-12-09", "hour": 21, "buy_price": 0.50, "sell_price": 0.30, "pv_kwh": 0.0, "consumption_kwh": 0.8, "curtailed_pv_kwh": 0.0, "action": "idle", "expected_soc": 50.0},
+            {"date": "2026-12-09", "hour": 22, "buy_price": 2.50, "sell_price": 1.80, "pv_kwh": 0.0, "consumption_kwh": 0.8, "curtailed_pv_kwh": 0.0, "action": "discharge", "expected_soc": 40.0},
+            {"date": "2026-12-09", "hour": 23, "buy_price": 2.50, "sell_price": 1.80, "pv_kwh": 0.0, "consumption_kwh": 0.8, "curtailed_pv_kwh": 0.0, "action": "idle", "expected_soc": 40.0},
+            {"date": "2026-12-10", "hour": 0, "buy_price": 1.20, "sell_price": 0.90, "pv_kwh": 0.0, "consumption_kwh": 0.8, "curtailed_pv_kwh": 0.0, "action": "idle", "expected_soc": 40.0},
+            {"date": "2026-12-10", "hour": 1, "buy_price": 0.70, "sell_price": 0.50, "pv_kwh": 0.0, "consumption_kwh": 0.8, "curtailed_pv_kwh": 0.0, "action": "grid_charge", "expected_soc": 50.0},
+            {"date": "2026-12-10", "hour": 2, "buy_price": 0.70, "sell_price": 0.50, "pv_kwh": 0.0, "consumption_kwh": 0.8, "curtailed_pv_kwh": 0.0, "action": "grid_charge", "expected_soc": 65.0},
+            {"date": "2026-12-10", "hour": 3, "buy_price": 0.70, "sell_price": 0.50, "pv_kwh": 0.0, "consumption_kwh": 0.8, "curtailed_pv_kwh": 0.0, "action": "grid_charge", "expected_soc": 80.0},
+            {"date": "2026-12-10", "hour": 4, "buy_price": 0.70, "sell_price": 0.50, "pv_kwh": 0.0, "consumption_kwh": 0.8, "curtailed_pv_kwh": 0.0, "action": "grid_charge", "expected_soc": 95.0},
+        ]
+
+        res_2h = find_best_appliance_window(schedule, cycle_hours=2.0, now_minute=0)
+        self.assertEqual(res_2h["start_hour"], 20)
+        self.assertEqual(res_2h["delay_hours"], 0)
+        self.assertAlmostEqual(res_2h["avg_price"], 0.50)
+
+        res_4h = find_best_appliance_window(schedule, cycle_hours=4.0, now_minute=0)
+        self.assertEqual(res_4h["start_hour"], 1)
+        self.assertEqual(res_4h["delay_hours"], 5)
+        self.assertAlmostEqual(res_4h["avg_price"], 0.70)
+
+        # Curtailed PV window beats even 0.50 grid buy
+        schedule[4]["curtailed_pv_kwh"] = 1.5
+        schedule[5]["curtailed_pv_kwh"] = 1.5
+        res_pv = find_best_appliance_window(schedule, cycle_hours=2.0, now_minute=0)
+        self.assertEqual(res_pv["start_hour"], 0)
+        self.assertEqual(res_pv["reason"], "Излишек солнца")
+        self.assertAlmostEqual(res_pv["avg_price"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
