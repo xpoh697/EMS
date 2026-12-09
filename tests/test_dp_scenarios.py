@@ -3060,6 +3060,47 @@ class TestFixedTariffSupport(unittest.TestCase):
         self.assertEqual(res_pv["reason"], "Излишек солнца")
         self.assertAlmostEqual(res_pv["avg_price"], 0.0)
 
+    def test_find_best_appliance_window_respects_max_horizon_hours(self):
+        """max_horizon_hours=12 must exclude cheaper windows far ahead (e.g. 25h) and pick tonight."""
+        from custom_components.ems.dp_engine import find_best_appliance_window
+
+        schedule = []
+        # 21:00..23:00 (expensive 1.80), 00:00..05:00 (1.15), 06:00..21:00 (1.50), 22:00..23:00 (0.90 - 25h ahead!)
+        for idx in range(28):
+            h = (21 + idx) % 24
+            d = "2026-12-09" if idx < 3 else ("2026-12-10" if idx < 27 else "2026-12-11")
+            if idx < 3:
+                bp = 1.80
+            elif idx <= 8:
+                bp = 1.15
+            elif idx < 25:
+                bp = 1.50
+            else:
+                bp = 0.90
+            schedule.append({
+                "date": d,
+                "hour": h,
+                "buy_price": bp,
+                "sell_price": 0.50,
+                "pv_kwh": 0.0,
+                "consumption_kwh": 0.8,
+                "curtailed_pv_kwh": 0.0,
+                "action": "idle",
+                "expected_soc": 50.0,
+            })
+
+        res_12h = find_best_appliance_window(schedule, cycle_hours=2.0, now_minute=5, max_horizon_hours=12.0)
+        self.assertLessEqual(res_12h["delay_hours"], 9)
+        self.assertAlmostEqual(res_12h["avg_price"], 1.15)
+
+        res_30h = find_best_appliance_window(schedule, cycle_hours=2.0, now_minute=5, max_horizon_hours=30.0)
+        self.assertGreaterEqual(res_30h["delay_hours"], 25)
+        self.assertAlmostEqual(res_30h["avg_price"], 0.90)
+
+        # Fallback to k=0 when max_horizon_hours < cycle_hours
+        res_tight = find_best_appliance_window(schedule, cycle_hours=3.0, now_minute=5, max_horizon_hours=2.0)
+        self.assertEqual(res_tight["delay_hours"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

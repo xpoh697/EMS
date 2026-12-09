@@ -2010,15 +2010,18 @@ def find_best_appliance_window(
     schedule: list[dict[str, Any]] | None,
     cycle_hours: float = 2.0,
     now_minute: int = 0,
+    max_horizon_hours: float | None = 12.0,
 ) -> dict[str, Any]:
-    """Find the cheapest contiguous window of `cycle_hours` in DP schedule."""
+    """Find the cheapest contiguous window of `cycle_hours` finishing within `max_horizon_hours`."""
     from datetime import datetime, timedelta
 
     dur = max(0.5, min(6.0, float(cycle_hours or 2.0)))
+    max_h = max(1.0, min(48.0, float(max_horizon_hours))) if max_horizon_hours is not None else 48.0
     if not schedule:
         return {
             "state": "Нет данных",
             "cycle_hours": dur,
+            "max_horizon_hours": max_h,
             "start_time": None,
             "end_time": None,
             "start_hour": None,
@@ -2070,6 +2073,9 @@ def find_best_appliance_window(
 
         if need > 1e-6:
             continue
+        end_offset = dur if k == 0 else ((k - 1) + rem_0 + dur)
+        if k > 0 and end_offset > max_h + 1e-6:
+            continue
 
         avg_cost = weighted_cost / dur
         avg_buy = weighted_buy / dur
@@ -2117,6 +2123,7 @@ def find_best_appliance_window(
         return {
             "state": "Недостаточно прогноза",
             "cycle_hours": dur,
+            "max_horizon_hours": max_h,
             "start_time": None,
             "end_time": None,
             "start_hour": None,
@@ -2146,6 +2153,7 @@ def find_best_appliance_window(
     return {
         "state": state_str,
         "cycle_hours": dur,
+        "max_horizon_hours": max_h,
         "start_time": best["start_time"],
         "end_time": best["end_time"],
         "start_hour": best["start_hour"],

@@ -8123,15 +8123,22 @@ class EmsApplianceBestTimeSensor(SensorEntity):
         entry_bus = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {})
         storage = entry_bus.get("storage")
         cycle_hours = float(getattr(storage, "appliance_cycle_hours", 2.0)) if storage else 2.0
+        max_horizon_hours = float(getattr(storage, "appliance_max_horizon_hours", 12)) if storage else 12.0
 
         dp_state = self.hass.states.get("sensor.dp")
         schedule = dp_state.attributes.get("schedule", []) if dp_state else []
         now = dt_util.now()
-        res = find_best_appliance_window(schedule, cycle_hours=cycle_hours, now_minute=now.minute)
+        res = find_best_appliance_window(
+            schedule,
+            cycle_hours=cycle_hours,
+            now_minute=now.minute,
+            max_horizon_hours=max_horizon_hours,
+        )
 
         self._state = res["state"]
         self._attrs = {
             "cycle_hours": res["cycle_hours"],
+            "max_horizon_hours": res["max_horizon_hours"],
             "start_time": res["start_time"],
             "end_time": res["end_time"],
             "start_hour": res["start_hour"],

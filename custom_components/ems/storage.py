@@ -44,6 +44,7 @@ class EmsScheduleStorage:
         self.storage_target_soc: float = 50.0
         self.balancing_interval_days: int = 14
         self.appliance_cycle_hours: float = 2.0
+        self.appliance_max_horizon_hours: int = 12
         self.last_full_soc_ts: str | None = None
         self.last_full_soc_value: float | None = None
         self.precharge_min_saving: float = 0.25
@@ -223,10 +224,12 @@ class EmsScheduleStorage:
                 self.storage_target_soc = float(data.get("storage_target_soc", 50.0))
                 self.balancing_interval_days = int(data.get("balancing_interval_days", 14))
                 self.appliance_cycle_hours = float(data.get("appliance_cycle_hours", 2.0))
+                self.appliance_max_horizon_hours = int(data.get("appliance_max_horizon_hours", 12))
             except (ValueError, TypeError):
                 self.storage_target_soc = 50.0
                 self.balancing_interval_days = 14
                 self.appliance_cycle_hours = 2.0
+                self.appliance_max_horizon_hours = 12
             raw_lfs = data.get("last_full_soc_ts")
             self.last_full_soc_ts = str(raw_lfs) if raw_lfs else None
             raw_lfv = data.get("last_full_soc_value")
@@ -272,6 +275,7 @@ class EmsScheduleStorage:
             "storage_target_soc": self.storage_target_soc,
             "balancing_interval_days": self.balancing_interval_days,
             "appliance_cycle_hours": self.appliance_cycle_hours,
+            "appliance_max_horizon_hours": self.appliance_max_horizon_hours,
             "last_full_soc_ts": self.last_full_soc_ts,
             "last_full_soc_value": self.last_full_soc_value,
         })
