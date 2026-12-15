@@ -1288,6 +1288,7 @@ class EmsPvForecastTodaySensor(RestoreSensor, SensorEntity):
         self._factor_history: list[float] = []
         self._is_fallback: bool = False
         self._curtail_occurred_today: bool = False
+        self._snow_occurred_today: bool = False
         self._last_day: int = dt_util.now().day
         self._actual_today_hourly: list[float] = [0.0] * 24
         self._last_actual_total: float | None = None
@@ -1304,6 +1305,13 @@ class EmsPvForecastTodaySensor(RestoreSensor, SensorEntity):
             model="EMS Controller",
             sw_version=VERSION,
         )
+
+    def _is_pv_under_snow(self) -> bool:
+        """Return True if pv_under_snow switch is active in storage."""
+        if self.hass is None:
+            return False
+        storage = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {}).get("storage")
+        return bool(getattr(storage, "pv_under_snow", False)) if storage else False
 
     @property
     def native_value(self) -> float:
@@ -1322,6 +1330,8 @@ class EmsPvForecastTodaySensor(RestoreSensor, SensorEntity):
             "actual_sensor": self._actual_generation_id,
             "forecast_type": "fallback" if self._is_fallback else "forecast",
             "curtail_occurred_today": self._curtail_occurred_today,
+            "pv_under_snow": self._is_pv_under_snow(),
+            "snow_occurred_today": self._snow_occurred_today,
             "inverter_mode_sensor": self._inverter_modes_list_id,
             "battery_soc_sensor": self._bat_soc_entity_id,
             "actual_today_hourly": self._actual_today_hourly,
@@ -1424,6 +1434,15 @@ class EmsPvForecastTodaySensor(RestoreSensor, SensorEntity):
             self.hass.bus.async_listen("ems_reset_pv_factor", self._handle_reset_pv_factor)
         )
 
+        @callback
+        def _handle_snow_update(event) -> None:
+            self._update_forecast()
+            self.async_write_ha_state()
+
+        self.async_on_remove(
+            self.hass.bus.async_listen("ems_pv_snow_updated", _handle_snow_update)
+        )
+
     @callback
     def _handle_reset_pv_factor(self, event) -> None:
         """Reset PV forecast Layer 2 factor and history back to 1.0."""
@@ -1437,10 +1456,11 @@ class EmsPvForecastTodaySensor(RestoreSensor, SensorEntity):
     def _handle_midnight_transition(self, now) -> None:
         """Handle transitioning internal trackers at midnight."""
         if now.day != self._last_day:
-            if self._factor is not None:
+            if self._factor is not None and not self._snow_occurred_today:
                 self._factor_history.append(self._factor)
                 self._factor_history = self._factor_history[-7:]
             self._curtail_occurred_today = False
+            self._snow_occurred_today = self._is_pv_under_snow()
             self._actual_today_hourly = [0.0] * 24
             self._last_actual_total = None
             self._last_day = now.day
@@ -1496,8 +1516,12 @@ class EmsPvForecastTodaySensor(RestoreSensor, SensorEntity):
         if curtail_active:
             self._curtail_occurred_today = True
 
-        # Only update Layer 2 factor if curtailment is not active and hasn't occurred today
-        if not self._curtail_occurred_today:
+        snow_now = self._is_pv_under_snow()
+        if snow_now:
+            self._snow_occurred_today = True
+
+        # Only update Layer 2 factor if curtailment/snow has not occurred today
+        if not self._curtail_occurred_today and not self._snow_occurred_today:
             # Sum baseline from hour 0 to current_hour - 1
             baseline_elapsed = sum(self._baselines[0:current_hour])
 
@@ -1520,11 +1544,11 @@ class EmsPvForecastTodaySensor(RestoreSensor, SensorEntity):
                 else:
                     self._factor = 1.0
 
-        # Apply factor to remaining hours of today
+        # Apply factor (or 0.0 when panels are under snow) to remaining hours of today
         new_forecasts = []
         for h in range(24):
             if h >= current_hour:
-                new_forecasts.append(round(self._baselines[h] * self._factor, 4))
+                new_forecasts.append(0.0 if snow_now else round(self._baselines[h] * self._factor, 4))
             else:
                 new_forecasts.append(self._baselines[h])
 
@@ -1631,6 +1655,13 @@ class EmsPvForecastTomorrowSensor(SensorEntity):
             sw_version=VERSION,
         )
 
+    def _is_pv_under_snow(self) -> bool:
+        """Return True if pv_under_snow switch is active in storage."""
+        if self.hass is None:
+            return False
+        storage = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {}).get("storage")
+        return bool(getattr(storage, "pv_under_snow", False)) if storage else False
+
     @property
     def native_value(self) -> float:
         """Return tomorrow's total forecast energy."""
@@ -1644,6 +1675,7 @@ class EmsPvForecastTomorrowSensor(SensorEntity):
             "baseline": self._baselines,
             "factor_today": self._factor,
             "source_sensor": self._source_forecast_id,
+            "pv_under_snow": self._is_pv_under_snow(),
             "forecast_type": "fallback" if self._is_fallback else "forecast",
         }
 
@@ -1672,6 +1704,15 @@ class EmsPvForecastTomorrowSensor(SensorEntity):
             async_track_time_change(
                 self.hass, self._async_hourly_trigger, minute=0, second=0
             )
+        )
+
+        @callback
+        def _handle_snow_update(event) -> None:
+            self._update_forecast()
+            self.async_write_ha_state()
+
+        self.async_on_remove(
+            self.hass.bus.async_listen("ems_pv_snow_updated", _handle_snow_update)
         )
 
     def _update_forecast(self) -> None:
@@ -1709,8 +1750,12 @@ class EmsPvForecastTomorrowSensor(SensorEntity):
                         pass
 
         self._factor = max(0.3, min(factor, 1.5))
-        self._forecasts = [round(val * self._factor, 4) for val in self._baselines]
-        self._state = round(sum(self._forecasts), 4)
+        if self._is_pv_under_snow():
+            self._forecasts = [0.0] * 24
+            self._state = 0.0
+        else:
+            self._forecasts = [round(val * self._factor, 4) for val in self._baselines]
+            self._state = round(sum(self._forecasts), 4)
 
         ems_log(
             self.hass,

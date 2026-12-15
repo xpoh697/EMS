@@ -2173,3 +2173,20 @@ def find_best_appliance_window(
             for c in ranked[:3]
         ],
     }
+
+
+def is_pv_snow_auto_clear(
+    raw_state: Any,
+    unit_of_measurement: str | None = None,
+    threshold_w: float = 1000.0,
+) -> bool:
+    """Return True if live PV generation exceeds threshold_w (1000 W = 1 kW)."""
+    if raw_state in (None, "unknown", "unavailable", ""):
+        return False
+    try:
+        val = float(raw_state)
+    except (ValueError, TypeError):
+        return False
+    unit = (unit_of_measurement or "").strip().lower()
+    power_w = val * 1000.0 if unit in ("kw", "квт") else val
+    return power_w > threshold_w

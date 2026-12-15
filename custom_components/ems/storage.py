@@ -41,6 +41,7 @@ class EmsScheduleStorage:
         self.limit_export_to_monthly_pv: bool = False
         self.winter_preservation_enabled: bool = False
         self.end_horizon_reserve_enabled: bool = True
+        self.pv_under_snow: bool = False
         self.storage_target_soc: float = 50.0
         self.balancing_interval_days: int = 14
         self.appliance_cycle_hours: float = 2.0
@@ -220,6 +221,7 @@ class EmsScheduleStorage:
                 self.last_grid_charge_soc = None
             self.winter_preservation_enabled = bool(data.get("winter_preservation_enabled", False))
             self.end_horizon_reserve_enabled = bool(data.get("end_horizon_reserve_enabled", True))
+            self.pv_under_snow = bool(data.get("pv_under_snow", False))
             try:
                 self.storage_target_soc = float(data.get("storage_target_soc", 50.0))
                 self.balancing_interval_days = int(data.get("balancing_interval_days", 14))
@@ -272,6 +274,7 @@ class EmsScheduleStorage:
             "last_grid_charge_soc": self.last_grid_charge_soc,
             "winter_preservation_enabled": self.winter_preservation_enabled,
             "end_horizon_reserve_enabled": self.end_horizon_reserve_enabled,
+            "pv_under_snow": self.pv_under_snow,
             "storage_target_soc": self.storage_target_soc,
             "balancing_interval_days": self.balancing_interval_days,
             "appliance_cycle_hours": self.appliance_cycle_hours,

@@ -3101,6 +3101,17 @@ class TestFixedTariffSupport(unittest.TestCase):
         res_tight = find_best_appliance_window(schedule, cycle_hours=3.0, now_minute=5, max_horizon_hours=2.0)
         self.assertEqual(res_tight["delay_hours"], 0)
 
+    def test_is_pv_snow_auto_clear_thresholds(self):
+        """Auto-clear triggers strictly above 1000 W (handling both W and kW units)."""
+        from custom_components.ems.dp_engine import is_pv_snow_auto_clear
+
+        self.assertFalse(is_pv_snow_auto_clear(None, "W"))
+        self.assertFalse(is_pv_snow_auto_clear("unavailable", "W"))
+        self.assertFalse(is_pv_snow_auto_clear("1000", "W"))
+        self.assertTrue(is_pv_snow_auto_clear("1001", "W"))
+        self.assertFalse(is_pv_snow_auto_clear("0.95", "kW"))
+        self.assertTrue(is_pv_snow_auto_clear("1.05", "kW"))
+
 
 if __name__ == "__main__":
     unittest.main()
