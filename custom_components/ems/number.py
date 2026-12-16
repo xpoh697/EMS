@@ -39,6 +39,7 @@ async def async_setup_entry(
         EmsBalancingIntervalDaysNumber(entry.entry_id, entry.title, storage),
         EmsApplianceCycleHoursNumber(entry.entry_id, entry.title, storage),
         EmsApplianceMaxHorizonHoursNumber(entry.entry_id, entry.title, storage),
+        EmsChargeBufferPctNumber(entry.entry_id, entry.title, storage),
     ])
 
 
@@ -672,3 +673,21 @@ class EmsApplianceMaxHorizonHoursNumber(_EmsStorageNumber):
         self._attr_name = "Appliance max finish horizon"
         self._attr_unique_id = f"{entry_id}_appliance_max_horizon_hours"
         self.entity_id = "number.ems_appliance_max_horizon_hours"
+
+
+class EmsChargeBufferPctNumber(_EmsStorageNumber):
+    """Extra battery charge buffer (% of daily net grid demand) when end-horizon reserve is off."""
+
+    _attr_native_min_value = 0.0
+    _attr_native_max_value = 50.0
+    _attr_native_step = 5.0
+    _attr_icon = "mdi:battery-plus"
+    _attr_native_unit_of_measurement = "%"
+    _storage_field = "charge_buffer_pct"
+    _default_value = 0.0
+
+    def __init__(self, entry_id: str, device_name: str, storage: Any) -> None:
+        super().__init__(entry_id, device_name, storage)
+        self._attr_name = "Charge Buffer"
+        self._attr_unique_id = f"{entry_id}_charge_buffer_pct"
+        self.entity_id = "number.ems_charge_buffer_pct"

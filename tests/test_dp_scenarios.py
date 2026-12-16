@@ -3112,6 +3112,85 @@ class TestFixedTariffSupport(unittest.TestCase):
         self.assertFalse(is_pv_snow_auto_clear("0.95", "kW"))
         self.assertTrue(is_pv_snow_auto_clear("1.05", "kW"))
 
+    def test_compute_charge_buffer_kwh_and_dp_integration(self):
+        """Charge buffer scales with daily expensive demand, caps at feasible headroom, skips flat/solar days, and raises night charge."""
+        from custom_components.ems.dp_engine import compute_charge_buffer_kwh
+
+        slots = [
+            {
+                "date": "2026-12-16",
+                "hour": h,
+                "buy_price": 0.70 if h < 6 else 1.50,
+                "sell_price": 0.40,
+                "pv_kwh": 0.0,
+                "consumption_kwh": 1.0,
+                "ev_kwh": 0.0,
+                "planned_boiler_kwh": 0.0,
+            }
+            for h in range(24)
+        ]
+        # 18 expensive hours (6..23) at 1.0 kWh / 0.90 eta_d = 20.0 kWh DC demand
+        buf_20 = compute_charge_buffer_kwh(
+            slots=slots,
+            target_date="2026-12-16",
+            charge_buffer_pct=20.0,
+            usable_capacity=27.0,
+            eta_charge=0.90,
+            eta_discharge=0.90,
+            cycle_cost=0.05,
+        )
+        self.assertAlmostEqual(buf_20, 4.0, delta=0.05)
+
+        # Headroom cap: usable_capacity=22.0 -> max_feasible = 22.0 - 20.0 = 2.0 kWh
+        buf_capped = compute_charge_buffer_kwh(
+            slots=slots,
+            target_date="2026-12-16",
+            charge_buffer_pct=20.0,
+            usable_capacity=22.0,
+            eta_charge=0.90,
+            eta_discharge=0.90,
+            cycle_cost=0.05,
+        )
+        self.assertAlmostEqual(buf_capped, 2.0, delta=0.05)
+
+        # Flat tariff -> 0.0
+        flat_slots = [{**s, "buy_price": 1.00} for s in slots]
+        self.assertEqual(
+            compute_charge_buffer_kwh(flat_slots, "2026-12-16", 20.0, 27.0, 0.90, 0.90, 0.05),
+            0.0,
+        )
+
+        # Solar-covered day -> 0.0
+        solar_slots = [{**s, "pv_kwh": 3.0 if 9 <= s["hour"] <= 16 else 0.0} for s in slots]
+        self.assertEqual(
+            compute_charge_buffer_kwh(solar_slots, "2026-12-16", 20.0, 27.0, 0.90, 0.90, 0.05),
+            0.0,
+        )
+
+        # End-to-end DP integration: passing buf_20 as min_end_usable charges ~4 kWh extra at night
+        cfg = DPConfig(
+            battery_capacity=30.0,
+            battery_min_soc=10.0,
+            battery_max_charge_power=12.0,
+            battery_max_discharge_power=8.5,
+            min_sell_price=0.04,
+            min_discharge_price=1.80,
+            min_arbitrage_profit=3.0,
+            min_energy_to_discharge=0.5,
+            eta_charge=0.90,
+            eta_discharge=0.90,
+        )
+        _, _, _, _, _, sum_no_buf = run_unified_dp(
+            slots=slots, current_usable=0.0, usable_capacity=27.0,
+            cycle_cost=0.05, terminal_value_per_kwh=0.75, min_end_usable=0.0, config=cfg,
+        )
+        _, _, _, _, _, sum_with_buf = run_unified_dp(
+            slots=slots, current_usable=0.0, usable_capacity=27.0,
+            cycle_cost=0.05, terminal_value_per_kwh=0.75, min_end_usable=buf_20, config=cfg,
+        )
+        self.assertGreaterEqual(sum_with_buf["end_usable_kwh"], buf_20 - 0.2)
+        self.assertGreater(sum_with_buf["planned_grid_charge_kwh"], sum_no_buf["planned_grid_charge_kwh"] + 3.5)
+
 
 if __name__ == "__main__":
     unittest.main()

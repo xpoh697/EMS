@@ -126,7 +126,7 @@ from .const import (
     STANDBY_LOSSES_PRESETS,
 )
 from .utils import ems_log, calculate_battery_degradation, parse_price_sensor, map_dp_to_physical, map_override_to_physical
-from .dp_engine import run_unified_dp, DPConfig, get_cvcc_charge_multiplier, compute_top_off_power_w, find_best_appliance_window
+from .dp_engine import run_unified_dp, DPConfig, get_cvcc_charge_multiplier, compute_top_off_power_w, find_best_appliance_window, compute_charge_buffer_kwh
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -2859,6 +2859,7 @@ class EmsDpSensor(SensorEntity):
                 preservation_target_soc=preservation_target_soc,
                 storage_floor_soc=storage_floor_soc,
                 end_horizon_reserve_enabled=bool(getattr(storage, "end_horizon_reserve_enabled", True)),
+                charge_buffer_pct=float(getattr(storage, "charge_buffer_pct", 0.0)),
             )
             result = await self.hass.async_add_executor_job(func)
 
@@ -3000,6 +3001,7 @@ class EmsDpSensor(SensorEntity):
         preservation_target_soc: float = 0.0,
         storage_floor_soc: float = 0.0,
         end_horizon_reserve_enabled: bool = True,
+        charge_buffer_pct: float = 0.0,
     ) -> dict[str, Any]:
         """Build grid of slots and call DP core helper."""
         from . import dp_engine
@@ -3103,6 +3105,17 @@ class EmsDpSensor(SensorEntity):
             terminal_value = max(min_sell_price, round(global_min_buy * live_eta_discharge - cycle_cost - 0.02, 4))
         else:
             terminal_value = max(min_sell_price, global_min_buy + cycle_cost)
+            if not end_horizon_reserve_enabled and charge_buffer_pct > 0.0:
+                target_buf_date = tomorrow_str if has_tomorrow_prices else today_str
+                min_end_usable = compute_charge_buffer_kwh(
+                    slots,
+                    target_buf_date,
+                    charge_buffer_pct,
+                    usable_capacity,
+                    live_eta_charge,
+                    live_eta_discharge,
+                    cycle_cost,
+                )
 
         precharge_target_usable = 0.0
         precharge_max_buy_cost = 0.0

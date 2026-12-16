@@ -2190,3 +2190,61 @@ def is_pv_snow_auto_clear(
     unit = (unit_of_measurement or "").strip().lower()
     power_w = val * 1000.0 if unit in ("kw", "квт") else val
     return power_w > threshold_w
+
+
+def compute_charge_buffer_kwh(
+    slots: list[dict[str, Any]],
+    target_date: str,
+    charge_buffer_pct: float,
+    usable_capacity: float,
+    eta_charge: float,
+    eta_discharge: float,
+    cycle_cost: float,
+) -> float:
+    """Compute an extra end-of-day battery charge buffer in kWh from daily demand.
+
+    Used when end_horizon_reserve_enabled is False: reserves
+    `net_grid_demand_dc * (charge_buffer_pct / 100)`, capped at
+    `usable_capacity - net_grid_demand_dc` so evening self-consumption is never
+    blocked by an unachievable reserve. Returns 0.0 on flat tariffs or when
+    daily expensive demand is already covered by PV surplus.
+    """
+    if charge_buffer_pct <= 0.0 or usable_capacity <= 0.0 or not slots:
+        return 0.0
+
+    buys = [float(s.get("buy_price", 0.0) or 0.0) for s in slots]
+    min_buy = min(buys)
+    max_buy = max(buys)
+    if (max_buy - min_buy) < 0.05:
+        return 0.0
+
+    eta_c = eta_charge if eta_charge > 0.0 else 1.0
+    eta_d = eta_discharge if eta_discharge > 0.0 else 1.0
+    eta_rt = eta_c * eta_d
+    eff_stored_cost = (min_buy / eta_rt) + cycle_cost
+
+    pv_surplus = 0.0
+    expensive_deficit_dc = 0.0
+    for s in slots:
+        if s.get("date") != target_date:
+            continue
+        pv = float(s.get("pv_kwh", 0.0) or 0.0)
+        cons = (
+            float(s.get("consumption_kwh", 0.0) or 0.0)
+            + float(s.get("ev_kwh", 0.0) or 0.0)
+            + float(s.get("planned_boiler_kwh", 0.0) or 0.0)
+        )
+        buy = float(s.get("buy_price", 0.0) or 0.0)
+        if pv > cons:
+            pv_surplus += pv - cons
+        elif cons > pv and buy > eff_stored_cost:
+            expensive_deficit_dc += (cons - pv) / eta_d
+
+    net_grid_demand_dc = max(0.0, expensive_deficit_dc - pv_surplus)
+    if net_grid_demand_dc <= 0.0:
+        return 0.0
+
+    pct = min(50.0, float(charge_buffer_pct))
+    raw_buffer = net_grid_demand_dc * (pct / 100.0)
+    max_feasible = max(0.0, usable_capacity - net_grid_demand_dc)
+    return round(min(raw_buffer, max_feasible), 2)
