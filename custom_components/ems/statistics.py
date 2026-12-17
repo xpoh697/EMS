@@ -35,7 +35,7 @@ def _calculate_hourly_averages(stats_list: list, tzinfo) -> dict[int, dict[int, 
         if isinstance(start, (int, float)):
             entry_dt = datetime.fromtimestamp(start, tz=tzinfo)
         elif isinstance(start, datetime):
-            entry_dt = start
+            entry_dt = start.astimezone(tzinfo) if tzinfo is not None and start.tzinfo is not None else start
         else:
             continue
 

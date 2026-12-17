@@ -154,6 +154,26 @@ def safe_round(val: Any, decimals: int = 4) -> float:
     except (ValueError, TypeError):
         return 0.0
 
+
+def _safe_float(val: Any, default: float | None = None) -> float | None:
+    """Safely cast value to float, returning default on error/None."""
+    if val is None:
+        return default
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_int(val: Any, default: int | None = None) -> int | None:
+    """Safely cast value to int, returning default on error/None."""
+    if val is None:
+        return default
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return default
+
 def normalize_to_utc(dt_val) -> datetime | None:
     """Нормализует datetime или строковое представление даты/времени к UTC."""
     if dt_val is None:
@@ -454,24 +474,6 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the EMS sensors from config entry."""
-    try:
-        from homeassistant.helpers import translation
-        cache = translation._async_get_translations_cache(hass)
-        cdata = getattr(cache, 'cache_data', None)
-        if cdata:
-            cached = getattr(cdata, 'cache', {})
-            loaded = getattr(cdata, 'loaded', {})
-            if isinstance(cached, dict):
-                for lang in list(cached.keys()):
-                    cached[lang] = {}
-            if isinstance(loaded, dict):
-                for lang in list(loaded.keys()):
-                    loaded[lang] = set()
-        for _lang in ('ru', 'en'):
-            await translation.async_get_translations(hass, _lang, 'options', integrations=[DOMAIN])
-        _LOGGER.debug("Refreshed translation cache for %s", DOMAIN)
-    except Exception as _t_err:
-        _LOGGER.debug("Could not refresh translation cache: %s", _t_err)
     config = entry.data
     options = entry.options
 
@@ -1148,23 +1150,23 @@ class EmsLoadConsumptionSensor(RestoreSensor, SensorEntity):
                 # Restore today's hourly values
                 today_attr = last_state.attributes.get("today")
                 if isinstance(today_attr, list) and len(today_attr) == 24:
-                    self._today_consumption = [float(x) for x in today_attr]
+                    self._today_consumption = safe_float_list(today_attr, 0.0)
                 else:
                     self._today_consumption = [0.0] * 24
 
                 # Restore tracker helpers
-                self._last_total_value = last_state.attributes.get("last_total_value")
-                self._last_hour = last_state.attributes.get("last_hour", now.hour)
-                self._last_day = last_state.attributes.get("last_day", now.day)
+                self._last_total_value = _safe_float(last_state.attributes.get("last_total_value"))
+                self._last_hour = _safe_int(last_state.attributes.get("last_hour"), now.hour)
+                self._last_day = _safe_int(last_state.attributes.get("last_day"), now.day)
                 self._last_date = today_str
 
                 if self._boiler_sensor_id:
                     boiler_today_attr = last_state.attributes.get("boiler_today")
                     if isinstance(boiler_today_attr, list) and len(boiler_today_attr) == 24:
-                        self._boiler_today_consumption = [float(x) for x in boiler_today_attr]
+                        self._boiler_today_consumption = safe_float_list(boiler_today_attr, 0.0)
                     else:
                         self._boiler_today_consumption = [0.0] * 24
-                    self._boiler_last_total_value = last_state.attributes.get("boiler_last_total_value")
+                    self._boiler_last_total_value = _safe_float(last_state.attributes.get("boiler_last_total_value"))
         else:
             self._state = 0.0
             self._today_consumption = [0.0] * 24
@@ -1484,11 +1486,11 @@ class EmsPvForecastTodaySensor(RestoreSensor, SensorEntity):
 
             actual_hourly_attr = last_state.attributes.get("actual_today_hourly")
             if isinstance(actual_hourly_attr, list) and len(actual_hourly_attr) == 24:
-                self._actual_today_hourly = [float(x) for x in actual_hourly_attr]
+                self._actual_today_hourly = safe_float_list(actual_hourly_attr, 0.0)
             else:
                 self._actual_today_hourly = [0.0] * 24
 
-            self._last_actual_total = last_state.attributes.get("last_actual_total")
+            self._last_actual_total = _safe_float(last_state.attributes.get("last_actual_total"))
             saved_date = _resolve_restored_local_date(last_state, now)
             if saved_date is not None and saved_date != today_str:
                 self._last_date = saved_date
@@ -1992,6 +1994,8 @@ class EmsDpSensor(SensorEntity):
         self._midnight_timer_unsub: Any = None
         self._last_dp_buy_prices: list[float] | None = None
         self._last_dp_sell_prices: list[float] | None = None
+        self._strategy_lock = asyncio.Lock()
+        self._strategy_gen: int = 0
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -2126,6 +2130,13 @@ class EmsDpSensor(SensorEntity):
         self.async_on_remove(
             self.hass.bus.async_listen("ems_monthly_export_updated", self._async_monthly_export_updated)
         )
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Cancel pending timers before entity removal."""
+        if self._midnight_timer_unsub is not None:
+            self._midnight_timer_unsub()
+            self._midnight_timer_unsub = None
+        await super().async_will_remove_from_hass()
 
     async def _async_hourly_trigger(self, datetime_now) -> None:
         """Handle hourly recalculation (with 60s midnight pause for price rollover)."""
@@ -2363,6 +2374,16 @@ class EmsDpSensor(SensorEntity):
                 )
                 return
 
+        self._strategy_gen += 1
+        my_gen = self._strategy_gen
+        async with self._strategy_lock:
+            if my_gen != self._strategy_gen:
+                return
+            await self._async_update_strategy_locked(force=force, my_gen=my_gen)
+
+    async def _async_update_strategy_locked(self, force: bool, my_gen: int) -> None:
+        """Execute strategy calculation serialized under _strategy_lock."""
+        now = dt_util.now()
         start_time = time.perf_counter()
 
         try:
@@ -2984,6 +3005,14 @@ class EmsDpSensor(SensorEntity):
                 charge_buffer_pct=float(getattr(storage, "charge_buffer_pct", 0.0)),
             )
             result = await self.hass.async_add_executor_job(func)
+            if my_gen != self._strategy_gen:
+                ems_log(
+                    self.hass,
+                    _LOGGER,
+                    logging.DEBUG,
+                    f"EMS DP: discarding stale calculation (gen={my_gen}, latest={self._strategy_gen})",
+                )
+                return
 
             self._charge_hours = result.get("charge_hours", [])
             self._discharge_hours = result.get("discharge_hours", [])
@@ -3456,10 +3485,11 @@ class EmsDpSensor(SensorEntity):
                 energy = pim_keys[key].get("planned_grid_import_kwh", 0.0)
             else:
                 slot_rem_frac = remaining_hour_fraction if idx == 0 else 1.0
+                # Use math_slots[idx]["consumption_kwh"], which already replaces historical avg_boiler
+                # with actual planned_boiler (no avg_boiler + planned_boiler double-counting).
                 slot_consumption_rate = (
-                    slot.get("consumption_kwh", 0.0)
+                    math_slots[idx].get("consumption_kwh", 0.0)
                     + slot.get("ev_kwh", 0.0)
-                    + slot.get("planned_boiler_kwh", 0.0)
                 )
                 slot_pv_rate = slot.get("pv_kwh", 0.0)
                 total_consumption = slot_consumption_rate * slot_rem_frac
@@ -3482,9 +3512,8 @@ class EmsDpSensor(SensorEntity):
                 effective_min_soc = min(slot_min_soc, base_floor_soc)
                 # Scale pv and consumption to remaining hour fraction for slot 0
                 slot_consumption = (
-                    slot.get("consumption_kwh", 0.0)
+                    math_slots[idx].get("consumption_kwh", 0.0)
                     + slot.get("ev_kwh", 0.0)
-                    + slot.get("planned_boiler_kwh", 0.0)
                 ) * remaining_hour_fraction
                 slot_pv = slot.get("pv_kwh", 0.0) * remaining_hour_fraction
                 slot_pv_surplus = max(0.0, slot_pv - slot_consumption)
@@ -3612,8 +3641,10 @@ class EmsDpSensor(SensorEntity):
             curtail_active = mode_config.curtail_pv if mode_config else False
             wasted = 0.0
             if curtail_active:
-                planned_boiler = float(slot.get("planned_boiler_kwh", 0.0) or 0.0)
-                consumption_actual = float(slot.get("consumption_kwh", 0.0) or 0.0) + planned_boiler
+                consumption_actual = (
+                    float(math_slots[idx].get("consumption_kwh", 0.0) or 0.0)
+                    + float(slot.get("ev_kwh", 0.0) or 0.0)
+                )
                 battery_charge = float(energy) if action in ("pv_charge", "grid_charge") else 0.0
                 wasted = max(0.0, float(slot.get("pv_kwh", 0.0) or 0.0) - consumption_actual - battery_charge)
                 wasted = round(wasted, 4)
@@ -3768,7 +3799,7 @@ class EmsSchedulerSensor(SensorEntity):
             self._dynamic_sale_pv_active = False
             return
 
-        schedule = dp_state.attributes.get("schedule", [])
+        schedule = self._slice_schedule_from_now(dp_state.attributes.get("schedule", []), now)
         if not schedule:
             self._dynamic_sale_pv_active = False
             return
@@ -3833,12 +3864,107 @@ class EmsSchedulerSensor(SensorEntity):
 
         return False, "" 
 
+    @staticmethod
+    def _slice_schedule_from_now(schedule: list[dict] | None, now: datetime) -> list[dict]:
+        """Slice DP schedule starting at current local (date, hour) or nearest upcoming slot."""
+        if not schedule:
+            return []
+        today_str = now.strftime("%Y-%m-%d")
+        current_hour = now.hour
+        first_upcoming_idx: int | None = None
+        for idx, slot in enumerate(schedule):
+            if not isinstance(slot, dict):
+                continue
+            slot_date = str(slot.get("date") or "")
+            slot_hour = _safe_int(slot.get("hour"))
+            if slot_hour is None:
+                continue
+            if slot_date == today_str and slot_hour == current_hour:
+                return schedule[idx:]
+            if first_upcoming_idx is None and (slot_date, slot_hour) >= (today_str, current_hour):
+                first_upcoming_idx = idx
+        if first_upcoming_idx is not None:
+            return schedule[first_upcoming_idx:]
+        return schedule
+
+    def _get_max_daily_discharge_kwh(self, storage: Any) -> float:
+        """Read configured max daily discharge cap in kWh."""
+        config = self._entry.data
+        options = self._entry.options
+        raw = getattr(
+            storage,
+            "max_daily_discharge_kwh",
+            options.get(
+                CONF_MAX_DAILY_DISCHARGE_KWH,
+                config.get(CONF_MAX_DAILY_DISCHARGE_KWH, DEFAULT_MAX_DAILY_DISCHARGE_KWH),
+            ),
+        )
+        return float(_safe_float(raw, 0.0) or 0.0)
+
+    def _is_daily_discharge_blocked(self, storage: Any) -> tuple[bool, str]:
+        """Return (blocked, reason) when daily battery-to-grid discharge limit is exhausted."""
+        max_daily = self._get_max_daily_discharge_kwh(storage)
+        if max_daily <= 0.0:
+            return True, "daily_battery_discharge_limit_reached: 0.00 >= 0.00 kWh"
+        cur_sold = 0.0
+        sold_state = self.hass.states.get("sensor.ems_battery_to_grid_today")
+        if sold_state and sold_state.state not in (None, "unknown", "unavailable"):
+            cur_sold = float(_safe_float(sold_state.state, 0.0) or 0.0)
+        if cur_sold >= max_daily:
+            return True, f"daily_battery_discharge_limit_reached: {cur_sold:.2f} >= {max_daily:.2f} kWh"
+        return False, ""
+
+    @staticmethod
+    def _is_override_effective(
+        active_override: str | None,
+        soc: float | None,
+        schedule: list[dict],
+        storage: Any,
+        now: datetime,
+    ) -> bool:
+        """Return True when active manual override has not yet reached its target_soc."""
+        if not active_override:
+            return False
+        parts = active_override.split(":", 1)
+        ov_act = parts[0]
+        ov_target = _safe_float(parts[1]) if len(parts) == 2 else None
+        if ov_act == "grid_charge":
+            target_soc = ov_target if ov_target is not None else 100.0
+            return soc is None or soc < target_soc
+        if ov_act == "discharge":
+            if ov_target is not None:
+                target_soc = ov_target
+            else:
+                min_morning = float(getattr(storage, "min_bat_soc_morning", 15.0))
+                min_evening = float(getattr(storage, "min_bat_soc_evening", 15.0))
+                if now.hour < 12:
+                    target_soc = min_morning
+                else:
+                    today_str = now.strftime("%Y-%m-%d")
+                    lsh = max(
+                        (
+                            int(s.get("hour", 0))
+                            for s in schedule
+                            if s.get("date") == today_str
+                            and s.get("action") == "discharge"
+                            and (_safe_int(s.get("hour"), 0) or 0) >= 12
+                        ),
+                        default=-1,
+                    )
+                    target_soc = min_evening if (lsh >= 12 and now.hour <= lsh) else min_morning
+            return soc is None or soc > target_soc
+        return True
+
     @property
     def native_value(self) -> str | None:
         """Return the state of the scheduler (current active mode)."""
         config = self._entry.data
         options = self._entry.options
         from .const import CONF_BAT_SOC_ENTITY, CONF_BAT_SOC_EMERGENCY, DEFAULT_BAT_SOC_EMERGENCY
+
+        # Safety Guard: If grid is lost, force OffGrid mode with highest priority
+        if self._grid_outage:
+            return "OffGrid"
 
         bat_soc_entity_id = options.get(CONF_BAT_SOC_ENTITY, config.get(CONF_BAT_SOC_ENTITY))
         bat_soc_emergency_val = options.get(CONF_BAT_SOC_EMERGENCY, config.get(CONF_BAT_SOC_EMERGENCY, DEFAULT_BAT_SOC_EMERGENCY))
@@ -3860,9 +3986,7 @@ class EmsSchedulerSensor(SensorEntity):
         # If actual SOC is <= emergency threshold, force bat_emergency
         if soc is not None and soc <= bat_soc_emergency_val:
             return "bat_emergency"
-        # Safety Guard: If grid is lost, force OffGrid mode with highest priority
-        if self._grid_outage:
-            return "OffGrid"
+
         storage = self.hass.data[DOMAIN][self._entry_id]["storage"]
         overrides = storage.get_overrides()
 
@@ -3873,11 +3997,16 @@ class EmsSchedulerSensor(SensorEntity):
         active_override = overrides.get(today_str, {}).get(str(current_hour))
 
         dp_state = self.hass.states.get("sensor.dp")
+        schedule = (
+            self._slice_schedule_from_now(dp_state.attributes.get("schedule", []), now)
+            if dp_state is not None
+            else []
+        )
 
-        if active_override is not None:
+        override_effective = self._is_override_effective(active_override, soc, schedule, storage, now)
+        if active_override is not None and override_effective:
             # Parse override action (may be "action:target_soc" format)
             active_override_action = active_override.split(":", 1)[0]
-            schedule = dp_state.attributes.get("schedule", []) if dp_state is not None else []
             current_slot = schedule[0] if schedule else {}
             sell_price = current_slot.get("sell_price", 0.0)
             pv_kwh = current_slot.get("pv_kwh", 0.0)
@@ -3899,21 +4028,22 @@ class EmsSchedulerSensor(SensorEntity):
                 min_discharge_price=storage.min_discharge_price,
                 cheap_ahead=cheap_ahead,
             )
-            if physical_mode == "sale_pv_bat" and self._is_monthly_export_blocked()[0]:
+            if physical_mode == "sale_pv_bat" and (
+                self._is_daily_discharge_blocked(storage)[0] or self._is_monthly_export_blocked()[0]
+            ):
                 return "sale_pv"
             return physical_mode
 
         if dp_state is None or dp_state.state in ("unknown", "unavailable"):
             return None
 
-        schedule = dp_state.attributes.get("schedule", [])
         if not schedule:
             return None
 
         base_mode = schedule[0].get("physical_mode", dp_state.state)
 
         # Apply battery SOC > 90% and time >= 12 override for pv export (sale_pv_no_bat)
-        if active_override is None and base_mode == "sale_pv_no_bat" and self._pv_export_soc_override_active:
+        if not override_effective and base_mode == "sale_pv_no_bat" and self._pv_export_soc_override_active:
             return "sale_pv"
 
         # Apply precalculated dynamic switching
@@ -3921,7 +4051,7 @@ class EmsSchedulerSensor(SensorEntity):
             return "sale_pv"
 
         # Apply PV surplus override for IDLE mode
-        if active_override is None and base_mode == "idle":
+        if not override_effective and base_mode == "idle":
             pv_sensor_id = options.get(CONF_CURRENT_PV_GENERATION, config.get(CONF_CURRENT_PV_GENERATION))
             load_sensor_id = options.get(CONF_CURRENT_HOUSE_CONSUMPTION, config.get(CONF_CURRENT_HOUSE_CONSUMPTION))
 
@@ -3944,9 +4074,11 @@ class EmsSchedulerSensor(SensorEntity):
                 except (ValueError, TypeError):
                     min_sell_price = 0.0
 
-                return "sale_pv" if sell_price > min_sell_price else "stop_sale"
+                return "sale_pv" if sell_price >= min_sell_price else "stop_sale"
 
-        if base_mode == "sale_pv_bat" and self._is_monthly_export_blocked()[0]:
+        if base_mode == "sale_pv_bat" and (
+            self._is_daily_discharge_blocked(storage)[0] or self._is_monthly_export_blocked()[0]
+        ):
             return "sale_pv"
 
         return base_mode
@@ -3957,18 +4089,19 @@ class EmsSchedulerSensor(SensorEntity):
         storage = self.hass.data[DOMAIN][self._entry_id]["storage"]
         dp_state = self.hass.states.get("sensor.dp")
 
+        now = dt_util.now()
+        today_str = now.strftime("%Y-%m-%d")
+        current_hour = now.hour
+
         schedule = []
         last_dp_call = None
         if dp_state is not None:
-            schedule = dp_state.attributes.get("schedule", [])
+            schedule = self._slice_schedule_from_now(dp_state.attributes.get("schedule", []), now)
             last_dp_call = dp_state.attributes.get("last_calculation")
 
         overrides = storage.get_overrides()
 
         # Calculate active override for the current hour
-        now = dt_util.now()
-        today_str = now.strftime("%Y-%m-%d")
-        current_hour = now.hour
         active_override = overrides.get(today_str, {}).get(str(current_hour))
 
         # Retrieve configuration details for SOC estimation
@@ -4065,7 +4198,7 @@ class EmsSchedulerSensor(SensorEntity):
             if ccl_state and ccl_state.state not in (None, "unknown", "unavailable"):
                 try:
                     ccl_a = float(ccl_state.state)
-                    if ccl_a > 0.0:
+                    if ccl_a >= 0.0:
                         bms_ccl_max_w = ccl_a * safe_voltage
                 except (ValueError, TypeError):
                     pass
@@ -4116,6 +4249,9 @@ class EmsSchedulerSensor(SensorEntity):
                 if _s_hour >= 12:
                     if _s_date not in last_sell_hour_by_date or _s_hour > last_sell_hour_by_date[_s_date]:
                         last_sell_hour_by_date[_s_date] = _s_hour
+
+        override_effective = self._is_override_effective(active_override, soc, schedule, storage, now)
+        limit_blocked_reason: str | None = None
 
         for slot_idx, slot in enumerate(schedule):
             action = slot.get("action", "idle")
@@ -4170,6 +4306,8 @@ class EmsSchedulerSensor(SensorEntity):
                     power_w = min(bat_max_charge_power, max(600.0, energy_for_power * 3000.0))
                 else:
                     power_w = min(bat_max_charge_power, energy_for_power * 1000.0)
+                if slot_idx == 0 and bms_ccl_max_w is not None:
+                    power_w = min(power_w, bms_ccl_max_w)
                 current_a = power_w / safe_voltage
             elif action in ("discharge", "self_consume"):
                 end_usable = max(0.0, usable_energy - energy)
@@ -4257,7 +4395,10 @@ class EmsSchedulerSensor(SensorEntity):
                                     1,
                                 )
                             else:
-                                p_w = round(min(bat_max_charge_power * cvcc_m, max(600.0, req_p_w)), 1)
+                                p_w = min(bat_max_charge_power * cvcc_m, max(600.0, req_p_w))
+                                if slot_idx == 0 and bms_ccl_max_w is not None:
+                                    p_w = min(p_w, bms_ccl_max_w)
+                                p_w = round(p_w, 1)
                             slot_data["power_w"] = p_w
                             slot_data["current_a"] = round(p_w / safe_voltage, 1)
                             slot_data["target_soc"] = _target_soc
@@ -4295,37 +4436,51 @@ class EmsSchedulerSensor(SensorEntity):
                             slot_data["soc"] = round(soc, 1)
 
                 if slot_idx == 0:
-                    is_high_soc_override = (self._pv_export_soc_override_active and slot_override is None)
+                    is_high_soc_override = (self._pv_export_soc_override_active and not override_effective)
                 else:
                     is_high_soc_override = (slot_hour >= 12 and slot_soc > 90.0 and slot_override is None)
 
                 if is_high_soc_override and slot_data.get("physical_mode") == "sale_pv_no_bat":
                     slot_data["physical_mode"] = "sale_pv"
+                if (
+                    slot_idx == 0
+                    and slot_data.get("physical_mode") == "sale_pv_no_bat"
+                    and self._dynamic_sale_pv_active
+                ):
+                    slot_data["physical_mode"] = "sale_pv"
 
-            # Enforce daily battery discharge limit on active slot
-            if slot_idx == 0 and slot_data.get('action') == 'discharge':
-                cur_sold = 0.0
-                _sold_st = self.hass.states.get('sensor.ems_battery_to_grid_today')
-                if _sold_st and _sold_st.state not in (None, 'unknown', 'unavailable'):
-                    try:
-                        cur_sold = float(_sold_st.state)
-                    except (ValueError, TypeError):
-                        cur_sold = 0.0
-                if max_daily_discharge_kwh == 0.0 or (max_daily_discharge_kwh > 0.0 and cur_sold >= max_daily_discharge_kwh):
-                    slot_data['action'] = 'self_consume'
-                    slot_data['physical_mode'] = 'sale_pv'
-                    slot_data['mapping_reason'] = f'daily_battery_discharge_limit_reached: {cur_sold:.2f} >= {max_daily_discharge_kwh:.2f} kWh'
+            # Enforce daily battery discharge and monthly PV export limits on active slot
+            if slot_idx == 0 and (
+                slot_data.get("action") == "discharge"
+                or slot_data.get("physical_mode") == "sale_pv_bat"
+            ):
+                _d_blocked, _d_reason = self._is_daily_discharge_blocked(storage)
+                if _d_blocked:
+                    slot_data["action"] = "self_consume"
+                    slot_data["physical_mode"] = "sale_pv"
+                    slot_data["mapping_reason"] = _d_reason
+                    slot_data["power_w"] = 0.0
+                    slot_data["current_a"] = 0.0
+                    slot_data.pop("target_soc", None)
+                    limit_blocked_reason = _d_reason
                 else:
                     _m_blocked, _m_reason = self._is_monthly_export_blocked()
                     if _m_blocked:
-                        slot_data['action'] = 'self_consume'
-                        slot_data['physical_mode'] = 'sale_pv'
-                        slot_data['mapping_reason'] = _m_reason
+                        slot_data["action"] = "self_consume"
+                        slot_data["physical_mode"] = "sale_pv"
+                        slot_data["mapping_reason"] = _m_reason
+                        slot_data["power_w"] = 0.0
+                        slot_data["current_a"] = 0.0
+                        slot_data.pop("target_soc", None)
+                        limit_blocked_reason = _m_reason
 
             if slot_idx == 0 and self._grid_outage:
                 slot_data["action"] = "OffGrid"
                 slot_data["physical_mode"] = "OffGrid"
                 slot_data["mapping_reason"] = f"EMERGENCY: OffGrid | Grid lost at {self._grid_outage_start}"
+                slot_data["power_w"] = 0.0
+                slot_data["current_a"] = 0.0
+                slot_data.pop("target_soc", None)
 
             dispatched_plan.append(slot_data)
             usable_energy = end_usable
@@ -4349,7 +4504,7 @@ class EmsSchedulerSensor(SensorEntity):
             base_mode = dp_state.state
 
         # Apply PV surplus override for IDLE mode in attributes
-        if active_override is None and base_mode == "idle":
+        if not override_effective and base_mode == "idle" and not self._grid_outage:
             pv_sensor_id = options.get(CONF_CURRENT_PV_GENERATION, config.get(CONF_CURRENT_PV_GENERATION))
             load_sensor_id = options.get(CONF_CURRENT_HOUSE_CONSUMPTION, config.get(CONF_CURRENT_HOUSE_CONSUMPTION))
 
@@ -4372,19 +4527,19 @@ class EmsSchedulerSensor(SensorEntity):
                 except (ValueError, TypeError):
                     min_sell_price = 0.0
 
-                overridden_mode = "sale_pv" if sell_price > min_sell_price else "stop_sale"
+                overridden_mode = "sale_pv" if sell_price >= min_sell_price else "stop_sale"
                 mapping_reason = f"idle_pv_surplus_override: {overridden_mode} (PV {current_pv:.1f}W > Load {current_load:.1f}W + 50W, Sell Price {sell_price:.4f} vs Min {min_sell_price:.4f})"
                 if dispatched_plan:
                     dispatched_plan[0]["physical_mode"] = overridden_mode
 
         # Apply battery SOC > 90% and time >= 12 override for pv export mapping reason
-        if active_override is None and base_mode == "sale_pv_no_bat" and self._pv_export_soc_override_active:
+        if not override_effective and base_mode == "sale_pv_no_bat" and self._pv_export_soc_override_active:
             if soc is not None:
                 mapping_reason = f"soc_high_noon_override: sale_pv (SOC {soc:.1f}% > 90% (hysteresis >= 88%), hour {current_hour} >= 12)"
             else:
                 mapping_reason = f"soc_high_noon_override: sale_pv (hour {current_hour} >= 12)"
 
-        if active_override is not None:
+        if active_override is not None and override_effective:
             raw_mode = active_override.split(":", 1)[0]
             current_slot = schedule[0] if schedule else {}
             sell_price = current_slot.get("sell_price", 0.0)
@@ -4409,7 +4564,11 @@ class EmsSchedulerSensor(SensorEntity):
             )
             mapping_reason = f"override: {active_override} | {override_reason}"
 
-        if soc is not None and soc <= bat_soc_emergency_val:
+        if limit_blocked_reason is not None and not self._grid_outage:
+            raw_mode = "self_consume"
+            mapping_reason = limit_blocked_reason
+
+        if soc is not None and soc <= bat_soc_emergency_val and not self._grid_outage:
             raw_mode = "bat_emergency"
             mapping_reason = "battery_emergency"
 
@@ -4570,15 +4729,35 @@ class EmsSchedulerSensor(SensorEntity):
                 )
             )
 
-        # React immediately when monthly sellable export quota hits zero or updates
+        # React immediately when monthly or daily discharge quota updates
         self.async_on_remove(
             self.hass.bus.async_listen("ems_monthly_export_updated", self._async_monthly_limit_changed)
         )
         self.async_on_remove(
             async_track_state_change_event(
-                self.hass, ["sensor.ems_monthly_sellable_energy"], self._async_monthly_limit_changed
+                self.hass,
+                ["sensor.ems_monthly_sellable_energy", "sensor.ems_battery_to_grid_today"],
+                self._async_monthly_limit_changed,
             )
         )
+        # Re-evaluate active slot and dynamic switching cleanly on every hour boundary (:00:00)
+        self.async_on_remove(
+            async_track_time_change(
+                self.hass, self._async_hourly_trigger, minute=0, second=0
+            )
+        )
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Cancel pending grid recovery timer before entity removal."""
+        if self._grid_recovery_timer_canceler is not None:
+            self._grid_recovery_timer_canceler()
+            self._grid_recovery_timer_canceler = None
+        await super().async_will_remove_from_hass()
+
+    async def _async_hourly_trigger(self, _datetime_now) -> None:
+        """Handle hourly transitions (including midnight slot switch before DP recalculates)."""
+        self._update_dynamic_switching()
+        self.async_write_ha_state()
 
     async def _async_dp_changed(self, event) -> None:
         """Handle DP sensor changes."""
@@ -4645,6 +4824,10 @@ class EmsSchedulerSensor(SensorEntity):
                 self.async_write_ha_state()
 
         elif state_val == "on" and self._grid_outage:
+            old_state = event.data.get("old_state")
+            if self._grid_recovery_timer_canceler is not None and old_state and old_state.state == "on":
+                return
+
             # Grid returned - schedule stabilization before clearing offgrid mode
             ems_log(
                 self.hass,
@@ -4845,16 +5028,16 @@ class EmsTodayProfitSensor(RestoreSensor, SensorEntity):
                     self._state = 0.0
 
                 # Restore attributes
-                self._today_import_kwh = float(last_state.attributes.get("today_import_kwh", 0.0))
-                self._today_import_price = float(last_state.attributes.get("today_import_price", 0.0))
-                self._today_export_kwh = float(last_state.attributes.get("today_export_kwh", 0.0))
-                self._today_export_price = float(last_state.attributes.get("today_export_price", 0.0))
-                self._today_house_consumption_cost = float(last_state.attributes.get("today_house_consumption_cost", 0.0))
+                self._today_import_kwh = float(_safe_float(last_state.attributes.get("today_import_kwh"), 0.0) or 0.0)
+                self._today_import_price = float(_safe_float(last_state.attributes.get("today_import_price"), 0.0) or 0.0)
+                self._today_export_kwh = float(_safe_float(last_state.attributes.get("today_export_kwh"), 0.0) or 0.0)
+                self._today_export_price = float(_safe_float(last_state.attributes.get("today_export_price"), 0.0) or 0.0)
+                self._today_house_consumption_cost = float(_safe_float(last_state.attributes.get("today_house_consumption_cost"), 0.0) or 0.0)
 
-                self._last_load_value = last_state.attributes.get("last_load_value")
-                self._last_import_value = last_state.attributes.get("last_import_value")
-                self._last_export_value = last_state.attributes.get("last_export_value")
-                self._last_day = last_state.attributes.get("last_day", now.day)
+                self._last_load_value = _safe_float(last_state.attributes.get("last_load_value"))
+                self._last_import_value = _safe_float(last_state.attributes.get("last_import_value"))
+                self._last_export_value = _safe_float(last_state.attributes.get("last_export_value"))
+                self._last_day = _safe_int(last_state.attributes.get("last_day"), now.day) or now.day
                 self._last_date = today_str
         else:
             self._reset_today(now.day, today_str)
@@ -5160,11 +5343,16 @@ class EmsRoiSensor(RestoreSensor, SensorEntity):
 
         last_state = await self.async_get_last_state()
         if last_state:
-            self._historical_returned = float(last_state.attributes.get("_historical_returned", 0.0))
+            self._historical_returned = float(_safe_float(last_state.attributes.get("_historical_returned"), 0.0) or 0.0)
             raw_history = last_state.attributes.get("_daily_history", [])
             if isinstance(raw_history, list):
-                self._daily_history = [float(x) for x in raw_history]
-            self._last_day = int(last_state.attributes.get("_last_day", dt_util.now().day))
+                cleaned_hist = []
+                for x in raw_history:
+                    fx = _safe_float(x)
+                    if fx is not None:
+                        cleaned_hist.append(fx)
+                self._daily_history = cleaned_hist
+            self._last_day = _safe_int(last_state.attributes.get("_last_day"), dt_util.now().day) or dt_util.now().day
 
             # Restore last today_profit from the actual today_profit sensor
             profit_state = self.hass.states.get("sensor.today_profit")
@@ -6002,7 +6190,6 @@ class EmsBoilerDpSensor(RestoreSensor, SensorEntity):
         try:
             await self._async_update_boiler_dp_inner(force=force)
         except Exception as err:
-            self.hass.data.setdefault(DOMAIN, {})["boiler_recalculating"] = False
             ems_log(
                 self.hass,
                 _LOGGER,
@@ -6010,6 +6197,8 @@ class EmsBoilerDpSensor(RestoreSensor, SensorEntity):
                 f"Unexpected error in async_update_boiler_dp: {err}",
                 exc_info=True,
             )
+        finally:
+            self.hass.data.setdefault(DOMAIN, {})["boiler_recalculating"] = False
 
     async def _async_update_boiler_dp_inner(self, force: bool = False) -> None:
         """Inner Boiler DP update guarded by outer exception handler."""
@@ -6166,10 +6355,10 @@ class EmsBoilerDpSensor(RestoreSensor, SensorEntity):
                 
                 t_max_elec = float(options.get(CONF_ELEC_BOILER_MAX_TEMP, config.get(CONF_ELEC_BOILER_MAX_TEMP, DEFAULT_ELEC_BOILER_MAX_TEMP)))
                 boiler_auto_temp_limit = float(getattr(storage, "boiler_auto_temp_limit", t_max_elec)) if storage else t_max_elec
-                t_max_elec = max(t_min, min(t_max_elec, boiler_auto_temp_limit))
+                t_max_elec = max(t_min + 0.5, min(t_max_elec, boiler_auto_temp_limit))
                 
                 t_max_gas = float(options.get(CONF_GAS_BOILER_MAX_TEMP, config.get(CONF_GAS_BOILER_MAX_TEMP, DEFAULT_GAS_BOILER_MAX_TEMP)))
-                t_max_gas = max(t_min, min(t_max_gas, boiler_auto_temp_limit))
+                t_max_gas = max(t_min + 0.5, min(t_max_gas, boiler_auto_temp_limit))
 
                 current_mode = str(self._state or "IDLE").upper()
                 is_heating_gas = "GAS" in current_mode
@@ -6308,6 +6497,10 @@ class EmsBoilerDpSensor(RestoreSensor, SensorEntity):
                 if slot_hour < len(boiler_tomorrow_profile):
                     hist_boiler = boiler_tomorrow_profile[slot_hour]
 
+            base_house_cons = float(slot.get("consumption_kwh", 0.0))
+            if not vacation_mode:
+                base_house_cons = max(0.0, base_house_cons - float(hist_boiler))
+
             slots.append({
                 "date": slot_date,
                 "hour": slot.get("hour"),
@@ -6316,7 +6509,7 @@ class EmsBoilerDpSensor(RestoreSensor, SensorEntity):
                 "physical_mode": slot.get("physical_mode", "idle"),
                 "expected_soc": float(slot.get("expected_soc", 50.0)),
                 "pv_kwh": float(slot.get("pv_kwh", 0.0)),
-                "consumption_kwh": float(slot.get("consumption_kwh", 0.0)),
+                "consumption_kwh": base_house_cons,
                 "planned_boiler_kwh": float(hist_boiler),
                 "actual_planned_boiler_kwh": float(slot.get("planned_boiler_kwh", 0.0)),
                 "action": slot.get("action", "idle"),
@@ -6374,10 +6567,10 @@ class EmsBoilerDpSensor(RestoreSensor, SensorEntity):
 
         t_max_elec = float(options.get(CONF_ELEC_BOILER_MAX_TEMP, config.get(CONF_ELEC_BOILER_MAX_TEMP, DEFAULT_ELEC_BOILER_MAX_TEMP)))
         boiler_auto_temp_limit = float(getattr(storage, "boiler_auto_temp_limit", t_max_elec))
-        t_max_elec = max(t_min, min(t_max_elec, boiler_auto_temp_limit))
+        t_max_elec = max(t_min + 0.5, min(t_max_elec, boiler_auto_temp_limit))
 
         t_max_gas = float(options.get(CONF_GAS_BOILER_MAX_TEMP, config.get(CONF_GAS_BOILER_MAX_TEMP, DEFAULT_GAS_BOILER_MAX_TEMP)))
-        t_max_gas = max(t_min, min(t_max_gas, boiler_auto_temp_limit))
+        t_max_gas = max(t_min + 0.5, min(t_max_gas, boiler_auto_temp_limit))
 
         gas_cost_m3 = float(options.get("gas_cost_m3", config.get("gas_cost_m3", 0.0)))
 
@@ -6489,8 +6682,11 @@ class EmsBoilerDpSensor(RestoreSensor, SensorEntity):
                         current_action
                     )
                     current_action = "IDLE"
-                if schedule_list and schedule_list[0].get("action") in ("GAS", "GAS_PUMP"):
-                    schedule_list[0]["action"] = "IDLE"
+                if schedule_list and schedule_list[0].get("mode") in ("GAS", "GAS_PUMP"):
+                    schedule_list[0]["mode"] = "IDLE"
+                    schedule_list[0]["bypass"] = bool(
+                        elec_ok and ((t_elec >= 35.0) if bypass_start else (t_elec >= 37.0))
+                    )
 
             self._state = current_action
             self._schedule = schedule_list
@@ -6657,10 +6853,10 @@ class EmsConversionLossesTodaySensor(RestoreSensor, SensorEntity):
         self._last_reset_day = restored_date
         if last_state and last_state.attributes:
             if restored_date == today_str:
-                restored_midnight = last_state.attributes.get("midnight_soc")
+                restored_midnight = _safe_float(last_state.attributes.get("midnight_soc"))
                 if restored_midnight is not None and restored_midnight < 90.0:
                     self._midnight_soc = restored_midnight
-            self._rte_pct = float(last_state.attributes.get("round_trip_efficiency_pct", 90.0))
+            self._rte_pct = float(_safe_float(last_state.attributes.get("round_trip_efficiency_pct"), 90.0) or 90.0)
 
         watch_entities = [e for e in [
             self._bat_soc_entity_id,
@@ -7043,8 +7239,8 @@ class EmsWeeklyLossRateSensor(RestoreSensor, SensorEntity):
 
         valid_days = []
         for d in self._history_7d:
-            inp = float(d.get("input_kwh", 0.0))
-            loss = float(d.get("loss_pct", 0.0))
+            inp = float(_safe_float(d.get("input_kwh"), 0.0) or 0.0)
+            loss = float(_safe_float(d.get("loss_pct"), 0.0) or 0.0)
             if inp < 1.0:
                 continue
             if loss > MAX_PLAUSIBLE_LOSS_PCT or loss < 0.0:
@@ -7062,8 +7258,8 @@ class EmsWeeklyLossRateSensor(RestoreSensor, SensorEntity):
             self._weekly_rte_pct = 86.5
             return
 
-        sum_in = sum(float(d.get("input_kwh", 0.0)) for d in valid_days)
-        sum_loss = sum(float(d.get("losses_kwh", 0.0)) for d in valid_days)
+        sum_in = sum(float(_safe_float(d.get("input_kwh"), 0.0) or 0.0) for d in valid_days)
+        sum_loss = sum(float(_safe_float(d.get("losses_kwh"), 0.0) or 0.0) for d in valid_days)
         self._total_input_7d_kwh = sum_in
         self._total_losses_7d_kwh = sum_loss
 
@@ -7134,7 +7330,7 @@ class EmsDailyEnergyFlowSensorBase(RestoreSensor, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        tot = sum(d.get("kwh", 0.0) for d in self._history_7d)
+        tot = sum(float(_safe_float(d.get("kwh"), 0.0) or 0.0) for d in self._history_7d)
         avg = tot / max(1, len(self._history_7d)) if self._history_7d else 0.0
         return {
             "current_power_w": round(self._current_power_w, 1),
@@ -7158,10 +7354,15 @@ class EmsDailyEnergyFlowSensorBase(RestoreSensor, SensorEntity):
         if last_state and last_state.attributes:
             hist = last_state.attributes.get("history_7_days")
             if isinstance(hist, list):
-                self._history_7d = [
-                    {"date": str(d.get("date")), "kwh": float(d.get("kwh", 0.0))}
-                    for d in hist if isinstance(d, dict) and "date" in d
-                ][-7:]
+                cleaned_hist = []
+                for d in hist:
+                    if isinstance(d, dict) and "date" in d:
+                        kwh_val = _safe_float(d.get("kwh"), 0.0)
+                        cleaned_hist.append({
+                            "date": str(d.get("date")),
+                            "kwh": float(kwh_val if kwh_val is not None else 0.0),
+                        })
+                self._history_7d = cleaned_hist[-7:]
         self._last_reset_day = _resolve_restored_reset_date(last_state, now)
 
         # Midnight reset check if restarted on another day
@@ -7550,7 +7751,7 @@ class EmsMaxDailyProfitSensor(RestoreSensor, SensorEntity):
                 self._max_profit = float(last_state.state)
             except (ValueError, TypeError):
                 self._max_profit = 0.0
-            self._last_day = int(last_state.attributes.get("_last_day", dt_util.now().day))
+            self._last_day = _safe_int(last_state.attributes.get("_last_day"), dt_util.now().day) or dt_util.now().day
 
         # Seed from sensor.roi if empty or fewer than 5 records
         if len(self._records) < 5:
@@ -7803,7 +8004,9 @@ class EmsMonthlySellableEnergySensor(RestoreSensor, SensorEntity):
         prev_val = ch["current_val"]
         if val is not None:
             now_local = dt_util.now()
-            is_month_start_window = (now_local.day == 1 and now_local.hour == 0 and now_local.minute < 5)
+            is_month_start_window = (now_local.day == 1 and now_local.hour == 0 and now_local.minute < 15)
+            if ch.get("pending_monthly_reset", False) and not is_month_start_window:
+                ch["pending_monthly_reset"] = False
             allow_total_reset = is_total and (ch.get("pending_monthly_reset", False) or is_month_start_window)
             if val <= 0.0:
                 if allow_total_reset:
@@ -8064,7 +8267,7 @@ class EmsMonthlySellableEnergySensor(RestoreSensor, SensorEntity):
             if is_total:
                 ch["is_total_monthly"] = True
                 ch["baseline_source"] = "direct_total"
-                ch["current_val"] = None
+                ch["current_val"] = float(snap_val) if snap_val is not None else None
                 ch["last_valid_ts"] = None
                 ch["pending_monthly_reset"] = True
             elif snap_val is not None:

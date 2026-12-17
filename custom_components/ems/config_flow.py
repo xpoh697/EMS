@@ -181,6 +181,14 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
         """Handle the Basic settings step."""
         if user_input is not None:
             self._user_input.update(user_input)
+            for _opt_ent in (
+                CONF_CURRENT_HOUSE_CONSUMPTION,
+                CONF_INVERTER_MODES_LIST,
+                CONF_GRID_SENSOR,
+                CONF_VACATION_MODE_ENTITY,
+            ):
+                if not user_input.get(_opt_ent):
+                    self._user_input.pop(_opt_ent, None)
             return self.async_create_entry(title="", data=self._user_input)
 
         def get_value(key):
@@ -193,7 +201,7 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
         load_profile_mode = self._user_input.get(CONF_LOAD_PROFILE_MODE, DEFAULT_LOAD_PROFILE_MODE)
         fallback_cons = self._user_input.get(CONF_FALLBACK_CONSUMPTION, DEFAULT_FALLBACK_CONSUMPTION)
         debug_val = self._user_input.get(CONF_DEBUG, DEFAULT_DEBUG)
-        vacation_entity_val = self._user_input.get(CONF_VACATION_MODE_ENTITY)
+        vacation_entity_val = get_value(CONF_VACATION_MODE_ENTITY)
 
         schema_dict = {}
 
@@ -233,39 +241,39 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
 
         # Optional: CONF_CURRENT_HOUSE_CONSUMPTION
         val_curr = get_value(CONF_CURRENT_HOUSE_CONSUMPTION)
-        if val_curr:
-            schema_dict[vol.Optional(CONF_CURRENT_HOUSE_CONSUMPTION, default=val_curr)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="sensor")
+        schema_dict[
+            vol.Optional(
+                CONF_CURRENT_HOUSE_CONSUMPTION,
+                description={"suggested_value": val_curr} if val_curr else {},
             )
-        else:
-            schema_dict[vol.Optional(CONF_CURRENT_HOUSE_CONSUMPTION)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="sensor")
-            )
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="sensor")
+        )
 
         # 2. Inverter Modes List
         val_inv = get_value(CONF_INVERTER_MODES_LIST)
-        if val_inv:
-            schema_dict[vol.Optional(CONF_INVERTER_MODES_LIST, default=val_inv)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain=["select", "input_select"])
+        schema_dict[
+            vol.Optional(
+                CONF_INVERTER_MODES_LIST,
+                description={"suggested_value": val_inv} if val_inv else {},
             )
-        else:
-            schema_dict[vol.Optional(CONF_INVERTER_MODES_LIST)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain=["select", "input_select"])
-            )
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain=["select", "input_select"])
+        )
 
         # Inverter Grid Presence Sensor (Optional / Auto-detect)
         val_grid = get_value(CONF_GRID_SENSOR)
-        if not val_grid and self.hass.states.get("binary_sensor.inverter_grid"):
+        if not val_grid and CONF_GRID_SENSOR not in self._user_input and self.hass.states.get("binary_sensor.inverter_grid"):
             val_grid = "binary_sensor.inverter_grid"
 
-        if val_grid:
-            schema_dict[vol.Optional(CONF_GRID_SENSOR, default=val_grid)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="binary_sensor")
+        schema_dict[
+            vol.Optional(
+                CONF_GRID_SENSOR,
+                description={"suggested_value": val_grid} if val_grid else {},
             )
-        else:
-            schema_dict[vol.Optional(CONF_GRID_SENSOR)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="binary_sensor")
-            )
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="binary_sensor")
+        )
 
         # 3. Calculation & Fallback Parameters
         schema_dict[vol.Required(CONF_STATISTICS_DAYS, default=stats_days)] = selector.NumberSelector(
@@ -301,14 +309,14 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
         schema_dict[vol.Required(CONF_DEBUG, default=debug_val)] = selector.BooleanSelector()
 
         # 5. Vacation Mode Entity (Optional)
-        if vacation_entity_val:
-            schema_dict[vol.Optional(CONF_VACATION_MODE_ENTITY, default=vacation_entity_val)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain=["input_boolean", "switch"])
+        schema_dict[
+            vol.Optional(
+                CONF_VACATION_MODE_ENTITY,
+                description={"suggested_value": vacation_entity_val} if vacation_entity_val else {},
             )
-        else:
-            schema_dict[vol.Optional(CONF_VACATION_MODE_ENTITY)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain=["input_boolean", "switch"])
-            )
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain=["input_boolean", "switch"])
+        )
 
         return self.async_show_form(
             step_id="basic_settings",
@@ -318,10 +326,10 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
     async def async_step_weather(self, user_input=None):
         """Handle the Weather & Temperature settings step."""
         if user_input is not None:
-            for opt_key in (CONF_OUTSIDE_TEMP_ENTITY, CONF_WEATHER_ENTITY):
-                if opt_key not in user_input:
-                    self._user_input.pop(opt_key, None)
             self._user_input.update(user_input)
+            for opt_key in (CONF_OUTSIDE_TEMP_ENTITY, CONF_WEATHER_ENTITY):
+                if not user_input.get(opt_key):
+                    self._user_input.pop(opt_key, None)
             return self.async_create_entry(title="", data=self._user_input)
 
         def get_value(key):
@@ -333,24 +341,24 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
         schema_dict = {}
 
         val_outside_temp = get_value(CONF_OUTSIDE_TEMP_ENTITY)
-        if val_outside_temp:
-            schema_dict[vol.Optional(CONF_OUTSIDE_TEMP_ENTITY, default=val_outside_temp)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="sensor")
+        schema_dict[
+            vol.Optional(
+                CONF_OUTSIDE_TEMP_ENTITY,
+                description={"suggested_value": val_outside_temp} if val_outside_temp else {},
             )
-        else:
-            schema_dict[vol.Optional(CONF_OUTSIDE_TEMP_ENTITY)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="sensor")
-            )
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="sensor")
+        )
 
         val_weather = get_value(CONF_WEATHER_ENTITY)
-        if val_weather:
-            schema_dict[vol.Optional(CONF_WEATHER_ENTITY, default=val_weather)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="weather")
+        schema_dict[
+            vol.Optional(
+                CONF_WEATHER_ENTITY,
+                description={"suggested_value": val_weather} if val_weather else {},
             )
-        else:
-            schema_dict[vol.Optional(CONF_WEATHER_ENTITY)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="weather")
-            )
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="weather")
+        )
 
         return self.async_show_form(
             step_id="weather",
@@ -361,6 +369,9 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
         """Handle the PV Forecast settings step."""
         if user_input is not None:
             self._user_input.update(user_input)
+            for _opt_ent in (CONF_CURRENT_PV_GENERATION, CONF_PV_GENERATION_TODAY):
+                if not user_input.get(_opt_ent):
+                    self._user_input.pop(_opt_ent, None)
             return self.async_create_entry(title="", data=self._user_input)
 
         def get_value(key):
@@ -375,14 +386,14 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
         # Optional: CONF_CURRENT_PV_GENERATION, CONF_PV_GENERATION_TODAY
         for key in [CONF_CURRENT_PV_GENERATION, CONF_PV_GENERATION_TODAY]:
             val = get_value(key)
-            if val:
-                schema_dict[vol.Optional(key, default=val)] = selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="sensor")
+            schema_dict[
+                vol.Optional(
+                    key,
+                    description={"suggested_value": val} if val else {},
                 )
-            else:
-                schema_dict[vol.Optional(key)] = selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="sensor")
-                )
+            ] = selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="sensor")
+            )
 
         # Required: CONF_PV_FORECAST_TODAY, CONF_PV_FORECAST_TOMORROW
         for key in [CONF_PV_FORECAST_TODAY, CONF_PV_FORECAST_TOMORROW]:
@@ -544,6 +555,12 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
                 CONF_BAT_CAPACITY_ENTITY,
                 CONF_PV_TOTAL_PRODUCTION_SENSOR,
                 CONF_MONTHLY_EXPORT_SENSOR,
+                CONF_BAT_CUR_POWER_ENTITY,
+                CONF_BAT_VOLTAGE,
+                CONF_BAT_MAX_CHARGE_CURRENT_ENTITY,
+                CONF_BAT_CHARGE_TODAY_ENTITY,
+                CONF_BAT_DISCHARGE_TODAY_ENTITY,
+                CONF_INVERTER_LOSSES_TODAY_ENTITY,
             ):
                 if not user_input.get(_opt_ent):
                     self._user_input.pop(_opt_ent, None)
@@ -701,25 +718,25 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
 
         # 4. Bat Current Power (entity) - Optional
         val_cur_pow = get_value(CONF_BAT_CUR_POWER_ENTITY)
-        if val_cur_pow:
-            schema_dict[vol.Optional(CONF_BAT_CUR_POWER_ENTITY, default=val_cur_pow)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="sensor")
+        schema_dict[
+            vol.Optional(
+                CONF_BAT_CUR_POWER_ENTITY,
+                description={"suggested_value": val_cur_pow} if val_cur_pow else {},
             )
-        else:
-            schema_dict[vol.Optional(CONF_BAT_CUR_POWER_ENTITY)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="sensor")
-            )
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="sensor")
+        )
 
         # 5. Bat Voltage (entity) - Optional
         val_voltage = get_value(CONF_BAT_VOLTAGE)
-        if val_voltage:
-            schema_dict[vol.Optional(CONF_BAT_VOLTAGE, default=val_voltage)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="sensor")
+        schema_dict[
+            vol.Optional(
+                CONF_BAT_VOLTAGE,
+                description={"suggested_value": val_voltage} if val_voltage else {},
             )
-        else:
-            schema_dict[vol.Optional(CONF_BAT_VOLTAGE)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="sensor")
-            )
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="sensor")
+        )
 
         # 5b. BMS Max Charge Current (CCL, entity) - Optional
         val_bms_ccl = get_value(CONF_BAT_MAX_CHARGE_CURRENT_ENTITY)
@@ -732,40 +749,40 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
 
         # 6. Bat Charge Today (entity) - Optional
         val_chg_today = get_value(CONF_BAT_CHARGE_TODAY_ENTITY)
-        if not val_chg_today and self.hass.states.get("sensor.inverter_today_battery_charge"):
+        if not val_chg_today and CONF_BAT_CHARGE_TODAY_ENTITY not in self._user_input and self.hass.states.get("sensor.inverter_today_battery_charge"):
             val_chg_today = "sensor.inverter_today_battery_charge"
-        if val_chg_today:
-            schema_dict[vol.Optional(CONF_BAT_CHARGE_TODAY_ENTITY, default=val_chg_today)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="sensor")
+        schema_dict[
+            vol.Optional(
+                CONF_BAT_CHARGE_TODAY_ENTITY,
+                description={"suggested_value": val_chg_today} if val_chg_today else {},
             )
-        else:
-            schema_dict[vol.Optional(CONF_BAT_CHARGE_TODAY_ENTITY)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="sensor")
-            )
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="sensor")
+        )
 
         # 7. Bat Discharge Today (entity) - Optional
         val_dis_today = get_value(CONF_BAT_DISCHARGE_TODAY_ENTITY)
-        if not val_dis_today and self.hass.states.get("sensor.inverter_today_battery_discharge"):
+        if not val_dis_today and CONF_BAT_DISCHARGE_TODAY_ENTITY not in self._user_input and self.hass.states.get("sensor.inverter_today_battery_discharge"):
             val_dis_today = "sensor.inverter_today_battery_discharge"
-        if val_dis_today:
-            schema_dict[vol.Optional(CONF_BAT_DISCHARGE_TODAY_ENTITY, default=val_dis_today)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="sensor")
+        schema_dict[
+            vol.Optional(
+                CONF_BAT_DISCHARGE_TODAY_ENTITY,
+                description={"suggested_value": val_dis_today} if val_dis_today else {},
             )
-        else:
-            schema_dict[vol.Optional(CONF_BAT_DISCHARGE_TODAY_ENTITY)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="sensor")
-            )
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="sensor")
+        )
 
         # 8. Inverter Losses Today (entity) - Optional
         val_inv_losses = get_value(CONF_INVERTER_LOSSES_TODAY_ENTITY)
-        if val_inv_losses:
-            schema_dict[vol.Optional(CONF_INVERTER_LOSSES_TODAY_ENTITY, default=val_inv_losses)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="sensor")
+        schema_dict[
+            vol.Optional(
+                CONF_INVERTER_LOSSES_TODAY_ENTITY,
+                description={"suggested_value": val_inv_losses} if val_inv_losses else {},
             )
-        else:
-            schema_dict[vol.Optional(CONF_INVERTER_LOSSES_TODAY_ENTITY)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="sensor")
-            )
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="sensor")
+        )
 
         # 6. Bat SOC Emergency level
         schema_dict[vol.Required(CONF_BAT_SOC_EMERGENCY, default=bat_soc_emergency)] = selector.NumberSelector(
@@ -786,6 +803,15 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
         """Handle the Boiler settings step."""
         if user_input is not None:
             self._user_input.update(user_input)
+            for _opt_ent in (
+                CONF_CWU_REQUEST_ENTITY,
+                CONF_CWU_SETPOINT_ENTITY,
+                CONF_TOTAL_WATER_METER_SENSOR,
+                CONF_WATER_FLOW_SENSOR,
+                CONF_PEOPLE_HOME_SENSOR,
+            ):
+                if not user_input.get(_opt_ent):
+                    self._user_input.pop(_opt_ent, None)
             return self.async_create_entry(title="", data=self._user_input)
 
         def get_value(key):
@@ -822,24 +848,24 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
 
         # Optional CWU Request and Setpoint entities
         val_cwu_req = get_value(CONF_CWU_REQUEST_ENTITY)
-        if val_cwu_req:
-            schema_dict[vol.Optional(CONF_CWU_REQUEST_ENTITY, default=val_cwu_req)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain=["input_boolean", "binary_sensor", "switch"])
+        schema_dict[
+            vol.Optional(
+                CONF_CWU_REQUEST_ENTITY,
+                description={"suggested_value": val_cwu_req} if val_cwu_req else {},
             )
-        else:
-            schema_dict[vol.Optional(CONF_CWU_REQUEST_ENTITY)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain=["input_boolean", "binary_sensor", "switch"])
-            )
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain=["input_boolean", "binary_sensor", "switch"])
+        )
 
         val_cwu_sp = get_value(CONF_CWU_SETPOINT_ENTITY)
-        if val_cwu_sp:
-            schema_dict[vol.Optional(CONF_CWU_SETPOINT_ENTITY, default=val_cwu_sp)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain=["input_number", "number", "sensor"])
+        schema_dict[
+            vol.Optional(
+                CONF_CWU_SETPOINT_ENTITY,
+                description={"suggested_value": val_cwu_sp} if val_cwu_sp else {},
             )
-        else:
-            schema_dict[vol.Optional(CONF_CWU_SETPOINT_ENTITY)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain=["input_number", "number", "sensor"])
-            )
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain=["input_number", "number", "sensor"])
+        )
 
         # Безопасное получение числовых значений
         gas_cap = self._user_input.get("gas_boiler_capacity", 100)
@@ -887,36 +913,36 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
 
         # Optional: CONF_TOTAL_WATER_METER_SENSOR (Total Water Meter in m³ or Liters)
         val_meter = get_value(CONF_TOTAL_WATER_METER_SENSOR)
-        if val_meter:
-            schema_dict[vol.Optional(CONF_TOTAL_WATER_METER_SENSOR, default=val_meter)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="sensor")
+        schema_dict[
+            vol.Optional(
+                CONF_TOTAL_WATER_METER_SENSOR,
+                description={"suggested_value": val_meter} if val_meter else {},
             )
-        else:
-            schema_dict[vol.Optional(CONF_TOTAL_WATER_METER_SENSOR)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="sensor")
-            )
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="sensor")
+        )
 
         # Optional: CONF_WATER_FLOW_SENSOR
         val_flow = get_value(CONF_WATER_FLOW_SENSOR)
-        if val_flow:
-            schema_dict[vol.Optional(CONF_WATER_FLOW_SENSOR, default=val_flow)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain=["sensor", "binary_sensor"])
+        schema_dict[
+            vol.Optional(
+                CONF_WATER_FLOW_SENSOR,
+                description={"suggested_value": val_flow} if val_flow else {},
             )
-        else:
-            schema_dict[vol.Optional(CONF_WATER_FLOW_SENSOR)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain=["sensor", "binary_sensor"])
-            )
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain=["sensor", "binary_sensor"])
+        )
 
         # Optional: CONF_PEOPLE_HOME_SENSOR
         val_people = get_value(CONF_PEOPLE_HOME_SENSOR)
-        if val_people:
-            schema_dict[vol.Optional(CONF_PEOPLE_HOME_SENSOR, default=val_people)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain=["sensor", "binary_sensor", "zone"])
+        schema_dict[
+            vol.Optional(
+                CONF_PEOPLE_HOME_SENSOR,
+                description={"suggested_value": val_people} if val_people else {},
             )
-        else:
-            schema_dict[vol.Optional(CONF_PEOPLE_HOME_SENSOR)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain=["sensor", "binary_sensor", "zone"])
-            )
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain=["sensor", "binary_sensor", "zone"])
+        )
 
         return self.async_show_form(
             step_id="boiler",

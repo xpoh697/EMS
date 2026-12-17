@@ -174,13 +174,19 @@ def parse_price_sensor(state_obj) -> tuple[list[float], list[float], bool, bool]
                     p = float(item["price"]) / 1000.0
                 except (ValueError, TypeError):
                     p = None
-            if h is not None and p is not None and 0 <= int(h) < 24:
-                val = round(float(p), 6)
+            if h is not None and p is not None:
+                try:
+                    h_int = int(h)
+                    if not (0 <= h_int < 24):
+                        continue
+                    val = round(float(p), 6)
+                except (ValueError, TypeError):
+                    continue
                 if is_tomorrow:
-                    price_tomorrow[int(h)] = val
+                    price_tomorrow[h_int] = val
                     tomorrow_has_data = True
                 elif is_today:
-                    price_today[int(h)] = val
+                    price_today[h_int] = val
                     today_has_data = True
 
     return price_today, price_tomorrow, today_has_data, tomorrow_has_data
@@ -215,6 +221,7 @@ def resolve_hourly_tariffs(
         buy_today, buy_tomorrow, buy_today_has_data, buy_tomorrow_has_data = parse_price_sensor(buy_state)
         if not buy_today_has_data and prev_buy_tomorrow and any(v != 0.0 for v in prev_buy_tomorrow):
             buy_today = list(prev_buy_tomorrow)
+            buy_today_has_data = True
             buy_rollover_used = True
         buy_today_source = "pstryk" if (buy_today_has_data and any(v != 0.0 for v in buy_today)) else "none"
         buy_tomorrow_source = "pstryk" if (buy_tomorrow_has_data and any(v != 0.0 for v in buy_tomorrow)) else "none"
@@ -231,6 +238,7 @@ def resolve_hourly_tariffs(
         sell_today, sell_tomorrow, sell_today_has_data, sell_tomorrow_has_data = parse_price_sensor(sell_state)
         if not sell_today_has_data and prev_sell_tomorrow and any(v != 0.0 for v in prev_sell_tomorrow):
             sell_today = list(prev_sell_tomorrow)
+            sell_today_has_data = True
             sell_rollover_used = True
         sell_today_source = "pstryk" if (sell_today_has_data and any(v != 0.0 for v in sell_today)) else "none"
         sell_tomorrow_source = "pstryk" if (sell_tomorrow_has_data and any(v != 0.0 for v in sell_tomorrow)) else "none"
@@ -338,7 +346,7 @@ def map_dp_to_physical(
     cheap_ahead: bool,
 ) -> tuple[str | None, str]:
     """Map a DP algorithmic action to a physical inverter mode, returning (mode, reason)."""
-    price_cond = "sell_price > min_sell_price" if sell_price > min_sell_price else "sell_price <= min_sell_price"
+    price_cond = "sell_price >= min_sell_price" if sell_price >= min_sell_price else "sell_price < min_sell_price"
     discharge_price_cond = "sell_price >= min_discharge_price" if sell_price >= min_discharge_price else "sell_price < min_discharge_price"
     pv_cond = "pv_kwh > 0.01" if pv_kwh > 0.01 else "pv_kwh <= 0.01"
     cheap_cond = f"cheap_ahead={cheap_ahead}"
@@ -361,12 +369,12 @@ def map_dp_to_physical(
         return "buy", reason
 
     # Actions: pv_charge, self_consume, normal, solar_export
-    if sell_price > min_sell_price:
-        if action == "solar_export" and pv_kwh > 0.01 and sell_price > min_sell_price:
+    if sell_price >= min_sell_price:
+        if action == "solar_export" and pv_kwh > 0.01 and sell_price >= min_sell_price:
             return "sale_pv_no_bat", reason
         return "sale_pv", reason
 
-    # sell_price <= min_sell_price
+    # sell_price < min_sell_price
     if cheap_ahead:
         return "no_pv_sale_no_bat", reason
     return "stop_sale", reason
@@ -386,7 +394,7 @@ def map_override_to_physical(
     'sale_pv_bat' regardless of sell_price — this prevents solar surplus
     from charging the battery during a forced-discharge override.
     """
-    price_cond = "sell_price > min_sell_price" if sell_price > min_sell_price else "sell_price <= min_sell_price"
+    price_cond = "sell_price >= min_sell_price" if sell_price >= min_sell_price else "sell_price < min_sell_price"
     discharge_price_cond = "sell_price >= min_discharge_price" if sell_price >= min_discharge_price else "sell_price < min_discharge_price"
     pv_cond = "pv_kwh > 0.01" if pv_kwh > 0.01 else "pv_kwh <= 0.01"
     cheap_cond = f"cheap_ahead={cheap_ahead}"
@@ -407,8 +415,8 @@ def map_override_to_physical(
         return "buy", reason
 
     # Actions: pv_charge, self_consume, normal, solar_export
-    if sell_price > min_sell_price:
-        if action == "solar_export" and pv_kwh > 0.01 and sell_price > min_sell_price:
+    if sell_price >= min_sell_price:
+        if action == "solar_export" and pv_kwh > 0.01 and sell_price >= min_sell_price:
             return "sale_pv_no_bat", reason
         return "sale_pv", reason
 

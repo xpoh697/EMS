@@ -11,6 +11,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.components import frontend, websocket_api
 from homeassistant.components.http import HomeAssistantView
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, CONF_DEBUG, VERSION
 from .utils import setup_ems_logger
@@ -19,14 +20,6 @@ _LOGGER = logging.getLogger(__name__)
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up EMS from a config entry."""
-    import sys, importlib
-    for _sub in ('const', 'dp_engine', 'boiler_dp_engine', 'utils', 'statistics', 'storage', 'sensor', 'number', 'select', 'switch', 'coordinator', 'services', 'config_flow'):
-        _mod_name = f'custom_components.ems.{_sub}'
-        if _mod_name in sys.modules:
-            try:
-                importlib.reload(sys.modules[_mod_name])
-            except Exception:
-                pass
     # Set up custom rotating file logger for the integration
     await setup_ems_logger(hass)
 
@@ -43,7 +36,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Initialize Boiler Controller
     from .boiler_controller import BoilerController
-    boiler_config = entry.options if entry.options else entry.data
+    boiler_config = {**entry.data, **entry.options}
     boiler_controller = BoilerController(hass, boiler_config)
     boiler_controller.entry_id = entry.entry_id
     await boiler_controller.async_setup()
@@ -109,21 +102,28 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
     boiler_controller = entry_data.get("boiler_controller")
+
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, ["sensor", "number", "select", "switch"])
     if boiler_controller:
         try:
             await boiler_controller.async_shutdown()
         except Exception as err:
             _LOGGER.error("Error shutting down BoilerController: %s", err)
 
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, ["sensor", "number", "select", "switch"])
     if unload_ok:
-        if entry.entry_id in hass.data.get(DOMAIN, {}):
-            hass.data[DOMAIN].pop(entry.entry_id)
-        
-        # Unload services if no entries remain
-        from .services import async_unload_services
-        async_unload_services(hass)
-        
+        domain_data = hass.data.get(DOMAIN, {})
+        if entry.entry_id in domain_data:
+            domain_data.pop(entry.entry_id)
+
+        # Unload services only when no other EMS config entries remain loaded
+        remaining_entries = any(
+            isinstance(v, dict) and "storage" in v
+            for v in domain_data.values()
+        )
+        if not remaining_entries:
+            from .services import async_unload_services
+            async_unload_services(hass)
+
     return unload_ok
 
 async def async_update_options_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -368,10 +368,14 @@ async def ws_get_history_30_days(hass: HomeAssistant, connection: websocket_api.
                 if isinstance(item, dict) and "start" in item and "price" in item:
                     try:
                         start_str = item["start"]
-                        if "T" in start_str:
-                            parts = start_str.split("T")
-                            date_part = parts[0]
-                            hour_part = int(parts[1].split(":")[0])
+                        parsed_dt = start_str if isinstance(start_str, datetime) else dt_util.parse_datetime(str(start_str))
+                        if parsed_dt is not None:
+                            if parsed_dt.tzinfo is None:
+                                local_dt = parsed_dt.replace(tzinfo=tzinfo)
+                            else:
+                                local_dt = dt_util.as_local(parsed_dt)
+                            date_part = local_dt.strftime("%Y-%m-%d")
+                            hour_part = local_dt.hour
                             price_val = float(item["price"])
                             target_means[(date_part, hour_part)] = round(price_val, 4)
                     except (ValueError, TypeError, IndexError):
@@ -387,7 +391,7 @@ async def ws_get_history_30_days(hass: HomeAssistant, connection: websocket_api.
             len(load_deltas), len(pv_deltas), len(import_deltas), len(export_deltas), len(soc_means), len(buy_means), len(sell_means)
         )
 
-        # Fill hourly grid for 31 days
+        # Fill hourly grid for 31 days using UTC-epoch stepping so DST transitions work cleanly
         now_local = datetime.now(tz=tzinfo)
         start_dt = (now_local - timedelta(days=31)).replace(hour=0, minute=0, second=0, microsecond=0)
         
@@ -396,9 +400,12 @@ async def ws_get_history_30_days(hass: HomeAssistant, connection: websocket_api.
         last_buy = 0.0
         last_sell = 0.0
         
-        current_dt = start_dt
         end_dt = now_local.replace(hour=23, minute=0, second=0, microsecond=0)
-        while current_dt <= end_dt:
+        current_ts = int(start_dt.timestamp())
+        end_ts = int(end_dt.timestamp())
+        while current_ts <= end_ts:
+            utc_dt = datetime.fromtimestamp(current_ts, tz=dt_util.UTC)
+            current_dt = utc_dt.astimezone(tzinfo) if tzinfo is not None else dt_util.as_local(utc_dt)
             date_str = current_dt.strftime("%Y-%m-%d")
             hour = current_dt.hour
             
@@ -449,12 +456,12 @@ async def ws_get_history_30_days(hass: HomeAssistant, connection: websocket_api.
                 "price_sell": sell_val,
             }
             
-            current_dt += timedelta(hours=1)
+            current_ts += 3600
             
-        # Clean up partial hours
+        # Clean up partial hours (allow 23h days on spring-forward DST)
         valid_days = {}
         for d, hrs in result_days.items():
-            if None not in hrs or d == now_local.strftime("%Y-%m-%d"):
+            if sum(1 for h in hrs if h is not None) >= 23 or d == now_local.strftime("%Y-%m-%d"):
                 valid_days[d] = [h for h in hrs if h is not None]
         
         _LOGGER.debug("ws_get_history_30_days: returning %d days of data", len(valid_days))

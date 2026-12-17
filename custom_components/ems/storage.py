@@ -1,6 +1,8 @@
 """Storage helper for EMS schedules and manual overrides."""
 from __future__ import annotations
 
+import asyncio
+import copy
 import logging
 import statistics
 from datetime import date, timedelta
@@ -24,6 +26,8 @@ class EmsScheduleStorage:
         self.hass = hass
         self.entry_id = entry_id
         self._store = Store(hass, STORAGE_VERSION, STORAGE_KEY.format(entry_id=entry_id))
+        self._save_lock = asyncio.Lock()
+        self._synced_options: dict[str, Any] = {}
         self._overrides: dict[str, dict[str, str]] = {}  # date -> hour -> action (inverter)
         self._boiler_overrides: dict[str, dict[str, str]] = {}  # date -> hour -> boiler mode
         self.last_override_change: str | None = None
@@ -116,6 +120,7 @@ class EmsScheduleStorage:
         if data is None:
             self._overrides = {}
             self._boiler_overrides = {}
+            self._synced_options = {}
             self.last_override_change = None
             self.min_bat_soc_evening = fallback_min_bat_soc_evening
             self.min_bat_soc_morning = fallback_min_bat_soc_morning
@@ -126,14 +131,26 @@ class EmsScheduleStorage:
             self.boiler_heating_end_hour = 23.0
             self.boiler_auto_temp_limit = 60.0
             self.min_arbitrage_profit = 0.0
-            self.max_daily_discharge_kwh = float(entry.options.get('max_daily_discharge_kwh', entry.data.get('max_daily_discharge_kwh', 0.0))) if entry else 0.0
+
+            def _init_opt_field(key: str, caster: Any, default: Any) -> Any:
+                if entry is not None and (key in entry.options or key in entry.data):
+                    raw_val = entry.options[key] if key in entry.options else entry.data[key]
+                    try:
+                        val = caster(raw_val)
+                    except (ValueError, TypeError):
+                        val = default
+                    self._synced_options[key] = val
+                    return val
+                return default
+
+            self.max_daily_discharge_kwh = _init_opt_field("max_daily_discharge_kwh", float, 0.0)
             self.monthly_baselines = {}
             self.price_history_by_date = {}
-            self.cheap_day_precharge_enabled = bool(entry.options.get('cheap_day_precharge_enabled', entry.data.get('cheap_day_precharge_enabled', False))) if entry else False
-            self.limit_export_to_monthly_pv = bool(entry.options.get('limit_export_to_monthly_pv', entry.data.get('limit_export_to_monthly_pv', False))) if entry else False
-            self.precharge_min_saving = float(entry.options.get('precharge_min_saving', entry.data.get('precharge_min_saving', 0.25))) if entry else 0.25
-            self.precharge_target_soc = float(entry.options.get('precharge_target_soc', entry.data.get('precharge_target_soc', 95.0))) if entry else 95.0
-            self.price_stats_days = int(entry.options.get('price_stats_days', entry.data.get('price_stats_days', 28))) if entry else 28
+            self.cheap_day_precharge_enabled = _init_opt_field("cheap_day_precharge_enabled", bool, False)
+            self.limit_export_to_monthly_pv = _init_opt_field("limit_export_to_monthly_pv", bool, False)
+            self.precharge_min_saving = _init_opt_field("precharge_min_saving", float, 0.25)
+            self.precharge_target_soc = _init_opt_field("precharge_target_soc", float, 95.0)
+            self.price_stats_days = _init_opt_field("price_stats_days", int, 28)
             self.last_grid_charge_price = None
             self.last_grid_charge_ts = None
             self.last_grid_charge_soc = None
@@ -146,6 +163,9 @@ class EmsScheduleStorage:
         else:
             self._overrides = data.get("overrides", {})
             self._boiler_overrides = data.get("boiler_overrides", {})
+            raw_synced = data.get("synced_options")
+            raw_synced = raw_synced if isinstance(raw_synced, dict) else {}
+            self._synced_options = {}
             self.last_override_change = data.get("last_override_change")
             
             old_soc_in_json = data.get("min_bat_soc")
@@ -163,51 +183,59 @@ class EmsScheduleStorage:
             self.boiler_heating_start_hour = float(data.get("boiler_heating_start_hour", 0.0))
             self.boiler_heating_end_hour = float(data.get("boiler_heating_end_hour", 23.0))
             self.boiler_auto_temp_limit = float(data.get("boiler_auto_temp_limit", 60.0))
+
+            def _resolve_opt_backed_field(key: str, caster: Any, default: Any) -> Any:
+                entry_val: Any = None
+                has_entry = False
+                if entry is not None and (key in entry.options or key in entry.data):
+                    raw_ev = entry.options[key] if key in entry.options else entry.data[key]
+                    try:
+                        entry_val = caster(raw_ev)
+                        has_entry = True
+                    except (ValueError, TypeError):
+                        has_entry = False
+
+                data_val: Any = None
+                has_data = False
+                if key in data and data[key] is not None:
+                    try:
+                        data_val = caster(data[key])
+                        has_data = True
+                    except (ValueError, TypeError):
+                        has_data = False
+
+                if has_entry:
+                    self._synced_options[key] = entry_val
+                    if key in raw_synced:
+                        try:
+                            synced_val = caster(raw_synced[key])
+                            options_changed = entry_val != synced_val
+                        except (ValueError, TypeError):
+                            options_changed = True
+                        if options_changed:
+                            return entry_val
+                        return data_val if has_data else entry_val
+                    # First load after introducing synced_options: apply Options Flow value if set in entry.options
+                    if entry is not None and key in entry.options:
+                        return entry_val
+                    return data_val if has_data else entry_val
+
+                return data_val if has_data else default
+
             try:
                 self.min_arbitrage_profit = float(data.get("min_arbitrage_profit", 0.0))
-                self.max_daily_discharge_kwh = float(data.get("max_daily_discharge_kwh", entry.options.get('max_daily_discharge_kwh', 0.0) if entry else 0.0))
             except (ValueError, TypeError):
                 self.min_arbitrage_profit = 0.0
-                self.max_daily_discharge_kwh = float(entry.options.get('max_daily_discharge_kwh', entry.data.get('max_daily_discharge_kwh', 0.0))) if entry else 0.0
+            self.max_daily_discharge_kwh = _resolve_opt_backed_field("max_daily_discharge_kwh", float, 0.0)
             raw_mb = data.get("monthly_baselines", {})
             self.monthly_baselines = raw_mb if isinstance(raw_mb, dict) else {}
             raw_ph = data.get("price_history_by_date", {})
             self.price_history_by_date = raw_ph if isinstance(raw_ph, dict) else {}
-            self.cheap_day_precharge_enabled = bool(
-                data.get(
-                    "cheap_day_precharge_enabled",
-                    entry.options.get("cheap_day_precharge_enabled", entry.data.get("cheap_day_precharge_enabled", False)) if entry else False,
-                )
-            )
-            self.limit_export_to_monthly_pv = bool(
-                data.get(
-                    "limit_export_to_monthly_pv",
-                    entry.options.get("limit_export_to_monthly_pv", entry.data.get("limit_export_to_monthly_pv", False)) if entry else False,
-                )
-            )
-            try:
-                self.precharge_min_saving = float(
-                    data.get(
-                        "precharge_min_saving",
-                        entry.options.get("precharge_min_saving", entry.data.get("precharge_min_saving", 0.25)) if entry else 0.25,
-                    )
-                )
-                self.precharge_target_soc = float(
-                    data.get(
-                        "precharge_target_soc",
-                        entry.options.get("precharge_target_soc", entry.data.get("precharge_target_soc", 95.0)) if entry else 95.0,
-                    )
-                )
-                self.price_stats_days = int(
-                    data.get(
-                        "price_stats_days",
-                        entry.options.get("price_stats_days", entry.data.get("price_stats_days", 28)) if entry else 28,
-                    )
-                )
-            except (ValueError, TypeError):
-                self.precharge_min_saving = 0.25
-                self.precharge_target_soc = 95.0
-                self.price_stats_days = 28
+            self.cheap_day_precharge_enabled = _resolve_opt_backed_field("cheap_day_precharge_enabled", bool, False)
+            self.limit_export_to_monthly_pv = _resolve_opt_backed_field("limit_export_to_monthly_pv", bool, False)
+            self.precharge_min_saving = _resolve_opt_backed_field("precharge_min_saving", float, 0.25)
+            self.precharge_target_soc = _resolve_opt_backed_field("precharge_target_soc", float, 95.0)
+            self.price_stats_days = _resolve_opt_backed_field("price_stats_days", int, 28)
             raw_lgc_p = data.get("last_grid_charge_price")
             try:
                 self.last_grid_charge_price = float(raw_lgc_p) if raw_lgc_p is not None else None
@@ -249,43 +277,46 @@ class EmsScheduleStorage:
         )
 
     async def async_save(self) -> None:
-        """Save data to JSON storage."""
-        await self._store.async_save({
-            "overrides": self._overrides,
-            "boiler_overrides": self._boiler_overrides,
-            "last_override_change": self.last_override_change,
-            "min_bat_soc": self.min_bat_soc,
-            "min_bat_soc_evening": self.min_bat_soc_evening,
-            "min_bat_soc_morning": self.min_bat_soc_morning,
-            "min_sell_price": self.min_sell_price,
-            "min_discharge_price": self.min_discharge_price,
-            "min_energy_to_discharge": self.min_energy_to_discharge,
-            "boiler_heating_start_hour": self.boiler_heating_start_hour,
-            "boiler_heating_end_hour": self.boiler_heating_end_hour,
-            "boiler_auto_temp_limit": self.boiler_auto_temp_limit,
-            "min_arbitrage_profit": self.min_arbitrage_profit,
-            "max_daily_discharge_kwh": self.max_daily_discharge_kwh,
-            "monthly_baselines": self.monthly_baselines,
-            "price_history_by_date": self.price_history_by_date,
-            "cheap_day_precharge_enabled": self.cheap_day_precharge_enabled,
-            "limit_export_to_monthly_pv": self.limit_export_to_monthly_pv,
-            "precharge_min_saving": self.precharge_min_saving,
-            "precharge_target_soc": self.precharge_target_soc,
-            "price_stats_days": self.price_stats_days,
-            "last_grid_charge_price": self.last_grid_charge_price,
-            "last_grid_charge_ts": self.last_grid_charge_ts,
-            "last_grid_charge_soc": self.last_grid_charge_soc,
-            "winter_preservation_enabled": self.winter_preservation_enabled,
-            "end_horizon_reserve_enabled": self.end_horizon_reserve_enabled,
-            "pv_under_snow": self.pv_under_snow,
-            "storage_target_soc": self.storage_target_soc,
-            "balancing_interval_days": self.balancing_interval_days,
-            "appliance_cycle_hours": self.appliance_cycle_hours,
-            "appliance_max_horizon_hours": self.appliance_max_horizon_hours,
-            "charge_buffer_pct": self.charge_buffer_pct,
-            "last_full_soc_ts": self.last_full_soc_ts,
-            "last_full_soc_value": self.last_full_soc_value,
-        })
+        """Save data to JSON storage safely with serialized snapshot."""
+        async with self._save_lock:
+            payload = {
+                "overrides": copy.deepcopy(self._overrides),
+                "boiler_overrides": copy.deepcopy(self._boiler_overrides),
+                "synced_options": copy.deepcopy(self._synced_options),
+                "last_override_change": self.last_override_change,
+                "min_bat_soc": self.min_bat_soc,
+                "min_bat_soc_evening": self.min_bat_soc_evening,
+                "min_bat_soc_morning": self.min_bat_soc_morning,
+                "min_sell_price": self.min_sell_price,
+                "min_discharge_price": self.min_discharge_price,
+                "min_energy_to_discharge": self.min_energy_to_discharge,
+                "boiler_heating_start_hour": self.boiler_heating_start_hour,
+                "boiler_heating_end_hour": self.boiler_heating_end_hour,
+                "boiler_auto_temp_limit": self.boiler_auto_temp_limit,
+                "min_arbitrage_profit": self.min_arbitrage_profit,
+                "max_daily_discharge_kwh": self.max_daily_discharge_kwh,
+                "monthly_baselines": copy.deepcopy(self.monthly_baselines),
+                "price_history_by_date": copy.deepcopy(self.price_history_by_date),
+                "cheap_day_precharge_enabled": self.cheap_day_precharge_enabled,
+                "limit_export_to_monthly_pv": self.limit_export_to_monthly_pv,
+                "precharge_min_saving": self.precharge_min_saving,
+                "precharge_target_soc": self.precharge_target_soc,
+                "price_stats_days": self.price_stats_days,
+                "last_grid_charge_price": self.last_grid_charge_price,
+                "last_grid_charge_ts": self.last_grid_charge_ts,
+                "last_grid_charge_soc": self.last_grid_charge_soc,
+                "winter_preservation_enabled": self.winter_preservation_enabled,
+                "end_horizon_reserve_enabled": self.end_horizon_reserve_enabled,
+                "pv_under_snow": self.pv_under_snow,
+                "storage_target_soc": self.storage_target_soc,
+                "balancing_interval_days": self.balancing_interval_days,
+                "appliance_cycle_hours": self.appliance_cycle_hours,
+                "appliance_max_horizon_hours": self.appliance_max_horizon_hours,
+                "charge_buffer_pct": self.charge_buffer_pct,
+                "last_full_soc_ts": self.last_full_soc_ts,
+                "last_full_soc_value": self.last_full_soc_value,
+            }
+            await self._store.async_save(payload)
 
     def update_last_full_soc(self, current_soc: float, now_dt: Any) -> bool:
         """Record timestamp and SOC when battery reaches >= 99% SOC (throttled to 1h unless SOC increases)."""
@@ -711,6 +742,7 @@ class EmsCalibrationStore:
             CALIBRATION_STORAGE_VERSION,
             CALIBRATION_STORAGE_KEY.format(entry_id=entry_id),
         )
+        self._save_lock = asyncio.Lock()
         self._data: dict = {}
 
     async def async_load(self) -> None:
@@ -729,8 +761,9 @@ class EmsCalibrationStore:
             _LOGGER.debug("EMS CalibrationStore loaded for entry %s.", self.entry_id)
 
     async def async_save(self) -> None:
-        """Persist calibration coefficients to disk immediately."""
-        await self._store.async_save(self._data)
+        """Persist calibration coefficients to disk safely."""
+        async with self._save_lock:
+            await self._store.async_save(copy.deepcopy(self._data))
 
     def get_all(self) -> dict:
         """Return a shallow copy of all stored calibration data."""

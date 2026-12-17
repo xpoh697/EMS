@@ -3,6 +3,7 @@ import logging
 import asyncio
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.event import (
+    async_call_later,
     async_track_state_change_event,
     async_track_time_interval,
     async_track_time_change,
@@ -37,10 +38,14 @@ class BoilerController:
         self.config = config
         self.entry_id = None
         self._water_store = Store(hass, 1, "ems_water_stats")
+        self._water_save_pending = False
         self._today_cold_water_liters = 0.0
         self._today_hot_water_liters = 0.0
         self._dhw_daily_profiles = {}
         self._dhw_hourly_profile = [0.0] * 24
+        self._cold_hourly_profile = [0.0] * 24
+        self._overnight_state: dict = {}
+        self._overnight_pending: dict = {}
         
         self.elec_heater = config.get("elec_boiler_heater")
         self.pump = config.get("circulation_pump")
@@ -51,6 +56,7 @@ class BoilerController:
         self.hw_circulation_pump = config.get(CONF_HW_CIRCULATION_PUMP)
         self.hw_circulation_return_temp = config.get(CONF_HW_CIRCULATION_RETURN_TEMP)
         self._cwu_active = False
+        self._cwu_timeout_unsub = None
         
         self._turned_on_by_ems = {}
         self._first_run = True
@@ -270,8 +276,9 @@ class BoilerController:
             except Exception as err:
                 _LOGGER.warning("BoilerController: error turning off calibration heating during shutdown: %s", err)
 
-        # 3. Отменяем активные фоновые задачи
+        # 3. Отменяем активные фоновые задачи и таймеры
         self._cancel_pump_only_timer()
+        self._cancel_cwu_timeout()
         tasks_to_cancel = [t for t in self._background_tasks if not t.done()]
         if hasattr(self, "_calibration_task") and self._calibration_task and not self._calibration_task.done():
             tasks_to_cancel.append(self._calibration_task)
@@ -287,10 +294,38 @@ class BoilerController:
             except Exception as err:
                 _LOGGER.warning("BoilerController: error during task cancellation: %s", err)
 
+        # 4. Сбрасываем/завершаем отложенное сохранение статистики воды
+        if hasattr(self, "_water_store") and self._water_store is not None:
+            if getattr(self, "_water_save_pending", False) and callable(getattr(self._water_store, "async_save", None)):
+                try:
+                    res = self._water_store.async_save(self._build_water_stats_data())
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception as err:
+                    _LOGGER.debug("BoilerController: error flushing water store during shutdown: %s", err)
+            if callable(getattr(self._water_store, "_async_cleanup_delay_save", None)):
+                try:
+                    self._water_store._async_cleanup_delay_save()
+                except Exception as err:
+                    _LOGGER.debug("BoilerController: error cleaning up delayed water save: %s", err)
+            if hasattr(self._water_store, "_write_data"):
+                self._water_store._write_data = None
+            self._water_save_pending = False
+
         self._background_tasks.clear()
         self._calibration_task = None
         self._pump_only_task = None
         _LOGGER.info("BoilerController: shutdown completed successfully.")
+
+    def _cancel_cwu_timeout(self) -> None:
+        """Cancel pending 600s CWU watchdog timer if scheduled."""
+        unsub = getattr(self, "_cwu_timeout_unsub", None)
+        if unsub is not None:
+            try:
+                unsub()
+            except Exception:
+                pass
+            self._cwu_timeout_unsub = None
 
     def _cancel_pump_only_timer(self) -> None:
         """Cancel pending manual PUMP_ONLY auto-stop timer if not running inside it."""
@@ -801,6 +836,8 @@ class BoilerController:
             self._today_cold_water_liters = 0.0
             self._today_hot_water_liters = 0.0
             self._today_meter_start = None
+            self._dhw_hourly_profile = [0.0] * 24
+            self._cold_hourly_profile = [0.0] * 24
 
         water_flow_entity = self.config.get(CONF_TOTAL_WATER_METER_SENSOR) or self.config.get(CONF_WATER_FLOW_SENSOR)
         if not water_flow_entity:
@@ -938,10 +975,10 @@ class BoilerController:
         except Exception as err:
             _LOGGER.warning("EMS Boiler Controller: Failed to load water stats: %s", err)
 
-    def _async_save_water_stats(self):
-        """Save persistent water statistics to storage."""
+    def _build_water_stats_data(self) -> dict:
+        """Build persistent water statistics payload."""
         now = dt_util.now()
-        data = {
+        return {
             "date": str(now.date()),
             "today_cold_water_liters": getattr(self, "_today_cold_water_liters", 0.0),
             "today_hot_water_liters": getattr(self, "_today_hot_water_liters", 0.0),
@@ -950,7 +987,16 @@ class BoilerController:
             "dhw_hourly_profile": getattr(self, "_dhw_hourly_profile", [0.0] * 24),
             "cold_hourly_profile": getattr(self, "_cold_hourly_profile", [0.0] * 24),
         }
-        self._water_store.async_delay_save(lambda: data, 5)
+
+    def _async_save_water_stats(self):
+        """Save persistent water statistics to storage."""
+        self._water_save_pending = True
+
+        def _data_cb():
+            self._water_save_pending = False
+            return self._build_water_stats_data()
+
+        self._water_store.async_delay_save(_data_cb, 5)
 
     async def _async_restore_stats_from_history(self):
         """Restore today's water stats and calculate 7-day DHW daily profiles from HA Recorder DB statistics."""
@@ -998,6 +1044,9 @@ class BoilerController:
         today_profile = [0.0] * 24
         today_cold_profile = [0.0] * 24
 
+        meter_state = self.hass.states.get(water_flow_entity)
+        meter_unit = str(meter_state.attributes.get("unit_of_measurement", "")).lower() if meter_state else ""
+
         for record in ent_stats:
             start_ts = record.get("start")
             if not start_ts:
@@ -1012,7 +1061,7 @@ class BoilerController:
             if change_val <= 0:
                 continue
 
-            unit = str(record.get("unit_of_measurement", "")).lower()
+            unit = str(record.get("unit_of_measurement") or meter_unit).lower()
             if "m³" in unit or "m3" in unit:
                 change_val *= 1000.0
 
@@ -1070,7 +1119,8 @@ class BoilerController:
                         continue
                     try:
                         val_m = float(st.state)
-                        val_l = val_m * 1000.0 if val_m < 1000.0 else val_m
+                        st_unit = str(st.attributes.get("unit_of_measurement") or meter_unit).lower()
+                        val_l = val_m * 1000.0 if ("m³" in st_unit or "m3" in st_unit) else val_m
                         dt = dt_util.as_local(st.last_updated)
                         if dt.date() == now.date():
                             hourly_vals[dt.hour].append(val_l)
@@ -1086,12 +1136,23 @@ class BoilerController:
                             prev_val = h_list[0]
                         h_end = h_list[-1]
                         delta = max(0.0, h_end - prev_val)
-                        computed_today_cold[h] = round(delta, 1)
+                        dhw_kwh_h = (
+                            today_profile[h]
+                            if today_profile[h] > 0.0
+                            else (
+                                self._dhw_hourly_profile[h]
+                                if h < len(getattr(self, "_dhw_hourly_profile", []))
+                                else 0.0
+                            )
+                        )
+                        dhw_l_h = dhw_kwh_h / 0.035 if dhw_kwh_h > 0.0 else 0.0
+                        computed_today_cold[h] = round(max(0.0, delta - dhw_l_h), 1)
                         prev_val = h_end
 
                 if any(v > 0 for v in computed_today_cold):
                     today_cold_profile = computed_today_cold
                     today_cold = sum(today_cold_profile)
+                    self._today_cold_water_liters = round(today_cold, 1)
         except Exception as err:
             _LOGGER.warning("EMS Boiler Controller: Failed to query recorder state changes: %s", err)
 
@@ -1409,10 +1470,6 @@ class BoilerController:
     # Passive Overnight Thermal Loss Calibration (01:00 AM - 05:00 AM)
     # Newton's Law LUT — температурно-брэкетная таблица 5°C шаг
     # =========================================================================
-
-    # Состояние state machine для overnight мониторинга (in-memory, не персистентное)
-    _overnight_state: dict = {}   # {"gas": {...}, "elec": {...}}
-    _overnight_pending: dict = {} # накопленные обновления LUT до финализации
 
     async def _async_overnight_start(self, _now=None):
         """Запуск ночного мониторинга в 01:00 — инициализация state machine."""
@@ -2662,8 +2719,52 @@ class BoilerController:
         """Callback when CWU request entity, setpoint, or return temp sensor changes state."""
         await self._async_check_cwu_request()
 
+    async def _async_deactivate_cwu_unlocked(self, turn_off_request: bool = True) -> None:
+        """Turn off CWU pumps (and writable request entity if enabled) while holding _actuation_lock."""
+        self._cancel_cwu_timeout()
+        self._cwu_active = False
+        self._cwu_start_time = None
+        if self.hw_circulation_pump:
+            await self._async_control_actuator(
+                self.hw_circulation_pump,
+                SWITCH_DOMAIN,
+                SERVICE_TURN_OFF,
+                STATE_OFF,
+                "EMS Boiler Controller (CWU Circulation Pump)"
+            )
+        if turn_off_request and self.cwu_request_entity:
+            req_domain = self.cwu_request_entity.split(".")[0]
+            if req_domain in ("input_boolean", "switch"):
+                await self._async_control_actuator(
+                    self.cwu_request_entity,
+                    req_domain,
+                    SERVICE_TURN_OFF,
+                    STATE_OFF,
+                    "EMS Boiler Controller (CWU Request Entity)"
+                )
+        if self.pump and not self._is_active_calibration() and not self._should_keep_pump_active_outside_cwu():
+            await self._async_control_actuator(
+                self.pump,
+                SWITCH_DOMAIN,
+                SERVICE_TURN_OFF,
+                STATE_OFF,
+                "EMS Boiler Controller (Boiler Loading Pump)"
+            )
+
+    async def _async_force_stop_cwu_timeout(self) -> None:
+        """Watchdog handler ensuring CWU pumps stop at 600s even if return temp sensor freezes."""
+        async with self._actuation_lock:
+            self._cwu_timeout_unsub = None
+            if not getattr(self, "_cwu_active", False):
+                return
+            self._cwu_completed_for_request = True
+            _LOGGER.info(
+                "EMS Boiler Controller: 600s CWU pulse watchdog expired — deactivating CWU recirculation pump and boiler loading pump."
+            )
+            await self._async_deactivate_cwu_unlocked(turn_off_request=True)
+
     async def _async_check_cwu_request(self):
-        """Check CWU request entity and return temperature setpoint to control CWU recirculation pump as a single 3-minute pulse."""
+        """Check CWU request entity and return temperature setpoint to control CWU recirculation pump as a single 10-minute pulse."""
         if not self.cwu_request_entity:
             return
 
@@ -2716,39 +2817,13 @@ class BoilerController:
                     if getattr(self, "_cwu_active", False):
                         # Currently ACTIVE -> check if we should deactivate
                         if return_temp >= threshold_off or is_timeout:
-                            self._cwu_active = False
-                            self._cwu_start_time = None
                             self._cwu_completed_for_request = True
                             reason = "10-minute pulse timeout reached" if is_timeout else f"return temp ({return_temp:.1f}°C) >= target ({threshold_off:.1f}°C)"
                             _LOGGER.info(
                                 "EMS Boiler Controller: Deactivating CWU recirculation pump and boiler loading pump (%s). Turning off CWU request entity.",
                                 reason
                             )
-                            if self.hw_circulation_pump:
-                                await self._async_control_actuator(
-                                    self.hw_circulation_pump,
-                                    SWITCH_DOMAIN,
-                                    SERVICE_TURN_OFF,
-                                    STATE_OFF,
-                                    "EMS Boiler Controller (CWU Circulation Pump)"
-                                )
-                            if self.cwu_request_entity:
-                                req_domain = self.cwu_request_entity.split(".")[0]
-                                await self._async_control_actuator(
-                                    self.cwu_request_entity,
-                                    req_domain,
-                                    SERVICE_TURN_OFF,
-                                    STATE_OFF,
-                                    "EMS Boiler Controller (CWU Request Entity)"
-                                )
-                            if self.pump and not self._is_active_calibration() and not self._should_keep_pump_active_outside_cwu():
-                                await self._async_control_actuator(
-                                    self.pump,
-                                    SWITCH_DOMAIN,
-                                    SERVICE_TURN_OFF,
-                                    STATE_OFF,
-                                    "EMS Boiler Controller (Boiler Loading Pump)"
-                                )
+                            await self._async_deactivate_cwu_unlocked(turn_off_request=True)
                         else:
                             # Keep running CWU recirculation pump and boiler loading pump (only if bypass is open and calibration is inactive)
                             if self.hw_circulation_pump:
@@ -2772,6 +2847,12 @@ class BoilerController:
                         if return_temp < threshold_on and max_boiler_temp >= threshold_on:
                             self._cwu_active = True
                             self._cwu_start_time = now
+                            self._cancel_cwu_timeout()
+
+                            async def _cwu_timeout_cb(_now) -> None:
+                                await self._async_force_stop_cwu_timeout()
+
+                            self._cwu_timeout_unsub = async_call_later(self.hass, 600, _cwu_timeout_cb)
                             _LOGGER.info(
                                 "EMS Boiler Controller: CWU request pulse started. Return temp (%.1f°C) < threshold (%.1f°C). "
                                 "Activating CWU recirculation pump and boiler loading pump for max 10 minutes.",
@@ -2797,27 +2878,10 @@ class BoilerController:
                 # Request entity turned OFF -> reset pulse completed flag
                 self._cwu_completed_for_request = False
                 if getattr(self, "_cwu_active", False):
-                    self._cwu_active = False
-                    self._cwu_start_time = None
                     _LOGGER.info(
                         "EMS Boiler Controller: CWU request turned OFF. Deactivating CWU recirculation pump and boiler loading pump."
                     )
-                    if self.hw_circulation_pump:
-                        await self._async_control_actuator(
-                            self.hw_circulation_pump,
-                            SWITCH_DOMAIN,
-                            SERVICE_TURN_OFF,
-                            STATE_OFF,
-                            "EMS Boiler Controller (CWU Circulation Pump)"
-                        )
-                    if self.pump and not self._is_active_calibration() and not self._should_keep_pump_active_outside_cwu():
-                        await self._async_control_actuator(
-                            self.pump,
-                            SWITCH_DOMAIN,
-                            SERVICE_TURN_OFF,
-                            STATE_OFF,
-                            "EMS Boiler Controller (Boiler Loading Pump)"
-                        )
+                    await self._async_deactivate_cwu_unlocked(turn_off_request=False)
 
     async def _async_set_boiler_mode(self, mode: str, recommended_bypass: str, *, expected_mode: str = "auto"):
         """Turn on/off actuators based on mode and recommended bypass."""
@@ -2881,7 +2945,7 @@ class BoilerController:
                         # 5. Fallback logic based on electric boiler temperature for IDLE
                         else:
                             t_elec_curr = self._get_elec_temp()
-                            t_min_cfg = float(self.entry.options.get(CONF_THERMOSTAT_SET_TEMP, self.config.get(CONF_THERMOSTAT_SET_TEMP, DEFAULT_THERMOSTAT_SET_TEMP))) if hasattr(self, "entry") else 40.0
+                            t_min_cfg = float(self.config.get(CONF_THERMOSTAT_SET_TEMP, DEFAULT_THERMOSTAT_SET_TEMP))
                             target_bypass = "ON" if (t_elec_curr is not None and t_elec_curr >= (t_min_cfg - 5.0)) else "OFF"
                             bypass_source = "Local Fallback Logic"
 

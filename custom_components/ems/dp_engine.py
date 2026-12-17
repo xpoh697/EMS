@@ -114,7 +114,7 @@ def compute_top_off_power_w(
     to that cap so BMS balancing taper is respected without forcing 3500 W."""
     effective_max_w = (
         min(bat_max_charge_power, bms_ccl_max_w)
-        if bms_ccl_max_w is not None and bms_ccl_max_w > 0.0
+        if bms_ccl_max_w is not None and bms_ccl_max_w >= 0.0
         else bat_max_charge_power
     )
     effective_min_w = min(effective_max_w, min_floor_w)
@@ -1582,6 +1582,21 @@ def run_unified_dp(
 
         slot_caps: dict[int, float] = {}
         if exceeded_dates or exceeded_months:
+            override_daily_used: dict[str, float] = {}
+            override_monthly_used: dict[str, float] = {}
+            if config.max_daily_discharge_kwh > 0.0:
+                for d_str, s_indices in dis_by_date.items():
+                    override_daily_used[d_str] = sum(
+                        amounts_by_slot[i] for i in s_indices if scaled_slots[i].get("override")
+                    )
+            if config.limit_export_to_monthly_pv:
+                for m_key, s_indices in dis_by_month.items():
+                    override_monthly_used[m_key] = sum(
+                        max(0.0, amounts_by_slot[i] - _slot_home_def(i))
+                        for i in s_indices
+                        if scaled_slots[i].get("override")
+                    )
+
             affected_indices = [
                 idx for idx in range(n_slots)
                 if not scaled_slots[idx].get("override")
@@ -1605,13 +1620,21 @@ def run_unified_dp(
                 m_key = d_str[:7]
                 if d_str not in rem_daily_map:
                     rem_daily_map[d_str] = (
-                        float(config.remaining_daily_discharge.get(d_str, config.max_daily_discharge_kwh))
+                        max(
+                            0.0,
+                            float(config.remaining_daily_discharge.get(d_str, config.max_daily_discharge_kwh))
+                            - override_daily_used.get(d_str, 0.0),
+                        )
                         if config.max_daily_discharge_kwh > 0.0
                         else float("inf")
                     )
                 if m_key not in rem_monthly_map:
                     rem_monthly_map[m_key] = (
-                        max(0.0, float(config.remaining_monthly_export.get(m_key, 0.0)))
+                        max(
+                            0.0,
+                            float(config.remaining_monthly_export.get(m_key, 0.0))
+                            - override_monthly_used.get(m_key, 0.0),
+                        )
                         if config.limit_export_to_monthly_pv
                         else float("inf")
                     )
@@ -1641,7 +1664,10 @@ def run_unified_dp(
             # Copy raw unscaled input slots so _is_second_pass applies forecast/fraction scaling exactly once
             new_slots = [dict(s) for s in slots]
             for idx, cap_val in slot_caps.items():
-                new_slots[idx]["max_discharge_energy"] = cap_val
+                prev_cap = new_slots[idx].get("max_discharge_energy")
+                new_slots[idx]["max_discharge_energy"] = (
+                    min(float(prev_cap), cap_val) if prev_cap is not None else cap_val
+                )
             _LOGGER.debug(
                 "EMS DP: Export budget exceeded (daily=%s, monthly=%s). Capped %d slots and re-running DP.",
                 sorted(exceeded_dates),
@@ -1751,17 +1777,6 @@ def run_unified_dp(
     total_paid_import = 0.0
     expected_trajectory: list[float] = []
 
-    # Compute last discharge hour in [12..23] per date for dynamic morning min SOC
-    _lsh: dict[str, int] = {}
-    for _ls_slot, _ls_act in zip(scaled_slots, types_by_slot, strict=False):
-        if _ls_act == ACT_DIS:
-            _ls_date = _ls_slot.get("date", "")
-            _ls_hour = _ls_slot.get("hour", 0)
-            if _ls_hour >= 12:
-                if _ls_date not in _lsh or _ls_hour > _lsh[_ls_date]:
-                    _lsh[_ls_date] = _ls_hour
-    # Do not mutate config.last_sell_hour_by_date in-place so caller can compare against prior state
-
     for idx, (slot, act, amount) in enumerate(zip(scaled_slots, types_by_slot, amounts_by_slot, strict=False)):
         start_usable = usable_energy
         soc_val = max(0.0, min(100.0, config.battery_min_soc + (start_usable / config.battery_capacity * 100.0)))
@@ -1781,9 +1796,15 @@ def run_unified_dp(
 
             if effective_grid_exp < min_grid_exp:
                 # If grid export portion is below limit, switch to self-consumption or idle
-                amount = round(amount, 2)
                 if home_deficit > 0.0:
-                    act = ACT_SELF_CONSUME
+                    eta_d = config.eta_discharge if config.eta_discharge > 0.0 else 1.0
+                    sc_amt = round(min(amount, home_deficit / eta_d), 2)
+                    if sc_amt > 0.0:
+                        amount = sc_amt
+                        act = ACT_SELF_CONSUME
+                    else:
+                        act = ACT_SOL
+                        amount = 0.0
                 else:
                     act = ACT_SOL
                     amount = 0.0
@@ -1795,23 +1816,30 @@ def run_unified_dp(
         if act == ACT_GRID_CHARGE and amount > 0 and not slot.get("override"):
             pv_surplus = max(0.0, slot["pv_kwh"] - (slot.get("consumption_kwh", 0.0) + slot.get("ev_kwh", 0.0) + slot.get("planned_boiler_kwh", 0.0)))
             net_grid = amount - pv_surplus
+            is_first_running_slot = (slot is scaled_slots[0] and remaining_hour_fraction < 1.0)
+            effective_net_grid = (net_grid / remaining_hour_fraction) if is_first_running_slot else net_grid
             is_balancing_to_full = config.preservation_floor_usable >= (usable_capacity * 0.98)
-            if net_grid < 0.25 or (soc_val >= 95.0 and not is_balancing_to_full):
-                if pv_surplus > 0.0:
-                    amount = round(pv_surplus, 2)
+            if effective_net_grid < 0.25 or (soc_val >= 95.0 and not is_balancing_to_full):
+                avail_cap = max(0.0, usable_capacity - usable_energy)
+                slot_max_chg = config.battery_max_charge_power * (
+                    remaining_hour_fraction if is_first_running_slot else 1.0
+                )
+                pvc_amt = round(min(pv_surplus, avail_cap, slot_max_chg), 2)
+                if pvc_amt > 0.0:
+                    amount = pvc_amt
                     act = ACT_PV_CHARGE
                     _LOGGER.debug(
                         "EMS DP: GRID_CHG→PV_CHG at %s %02dh "
-                        "(net_grid=%.3f kWh < 0.25 threshold or soc=%.1f%% >= 95%%, pv_surplus=%.3f kWh)",
-                        slot.get("date"), slot.get("hour"), net_grid, soc_val, pv_surplus,
+                        "(eff_net_grid=%.3f kWh < 0.25 threshold or soc=%.1f%% >= 95%%, pv_surplus=%.3f kWh, amt=%.2f kWh)",
+                        slot.get("date"), slot.get("hour"), effective_net_grid, soc_val, pv_surplus, pvc_amt,
                     )
                 else:
                     act = ACT_SOL
                     amount = 0.0
                     _LOGGER.debug(
                         "EMS DP: GRID_CHG→SOL at %s %02dh "
-                        "(net_grid=%.3f kWh < 0.25 threshold or soc=%.1f%% >= 95%%, no pv_surplus)",
-                        slot.get("date"), slot.get("hour"), net_grid, soc_val,
+                        "(eff_net_grid=%.3f kWh < 0.25 threshold or soc=%.1f%% >= 95%%, no pv_surplus)",
+                        slot.get("date"), slot.get("hour"), effective_net_grid, soc_val,
                     )
 
         # Preserve sub-step PV_CHARGE on the current running fractional slot (e.g. minute 58)
@@ -1889,6 +1917,9 @@ def run_unified_dp(
                 ):
                     act = ACT_SELF_CONSUME
                     amount = max(0.01, round(needed_dc, 2))
+
+        types_by_slot[idx] = act
+        amounts_by_slot[idx] = amount
 
         if act == ACT_DIS and amount > 0:
             end_usable = usable_energy - amount
@@ -1987,6 +2018,16 @@ def run_unified_dp(
                 "expected_start_usable_kwh": round(start_usable, 2),
                 "expected_end_usable_kwh": round(start_usable, 2),
             })
+
+    # Compute last discharge hour in [12..23] per date after post-processing downgrades
+    _lsh: dict[str, int] = {}
+    for _ls_slot, _ls_act in zip(scaled_slots, types_by_slot, strict=False):
+        if _ls_act == ACT_DIS:
+            _ls_date = _ls_slot.get("date", "")
+            _ls_hour = _ls_slot.get("hour", 0)
+            if _ls_hour >= 12:
+                if _ls_date not in _lsh or _ls_hour > _lsh[_ls_date]:
+                    _lsh[_ls_date] = _ls_hour
 
     return charge_hours, discharge_hours, pv_charge_hours, self_consume_hours, paid_import_hours, {
         "slot_count": n_slots,

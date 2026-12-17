@@ -171,34 +171,34 @@ def run_boiler_dp(
     max_sell_today = max([float(s.get("sell_price", 0.0) or 0.0) for s in slots if s.get("date") == today_date and float(s.get("pv_kwh", 0.0) or 0.0) > 0.5], default=0.0)
     max_sell_tomorrow = max([float(s.get("sell_price", 0.0) or 0.0) for s in slots if s.get("date") != today_date and float(s.get("pv_kwh", 0.0) or 0.0) > 0.5], default=0.0)
     
-    # 2.1 Calculate historical averages budget
+    # 2.1 & 2.2 Calculate historical averages budget and wasted/curtailed PV
+    # Note: consumption_kwh is base house load WITHOUT avg_boiler (planned_boiler),
+    # so curtailed surplus pv - consumption - battery_charge already covers curtailed PV for the slot.
+    # For non-curtailed (or zero-wasted) slots when export is unpaid (max_sell <= 0), historical boiler
+    # draw adds to the baseline free budget without double-counting already-counted curtailed energy.
     boiler_average_budget_today = 0.0
     boiler_average_budget_tomorrow = 0.0
-    for slot in slots:
-        planned_boiler = float(slot.get("planned_boiler_kwh", 0.0))
-        if slot.get("date") == today_date:
-            boiler_average_budget_today += planned_boiler
-        else:
-            boiler_average_budget_tomorrow += planned_boiler
-
-    # 2.2 Calculate wasted/curtailed PV
     curtailed_pv_today = 0.0
     curtailed_pv_tomorrow = 0.0
     for slot in slots:
+        planned_boiler = float(slot.get("planned_boiler_kwh", 0.0))
         mode_name = slot.get("physical_mode", "idle")
         mode_config = INVERTER_MODES.get(mode_name)
         curtail_active = mode_config.curtail_pv if mode_config else False
+        wasted = 0.0
         if curtail_active:
             pv_kwh = float(slot.get("pv_kwh", 0.0))
-            planned_boiler = float(slot.get("planned_boiler_kwh", 0.0))
             consumption_kwh = float(slot.get("consumption_kwh", 0.0))
             action = slot.get("action", "idle")
             battery_charge = float(slot.get("energy_kwh", 0.0)) if action in ("pv_charge", "grid_charge") else 0.0
             wasted = max(0.0, pv_kwh - consumption_kwh - battery_charge)
-            if slot.get("date") == today_date:
-                curtailed_pv_today += wasted
-            else:
-                curtailed_pv_tomorrow += wasted
+        non_curtailed_boiler = max(0.0, planned_boiler - wasted) if curtail_active else planned_boiler
+        if slot.get("date") == today_date:
+            boiler_average_budget_today += non_curtailed_boiler
+            curtailed_pv_today += wasted
+        else:
+            boiler_average_budget_tomorrow += non_curtailed_boiler
+            curtailed_pv_tomorrow += wasted
 
     # 2.3 Sum 1 and 2 to get total budget (with a 10% safety margin)
     # If solar export is paid (max_sell > 0), the historical average budget is not free
