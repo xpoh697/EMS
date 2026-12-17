@@ -47,26 +47,23 @@ class EmsBoilerModeSelect(SelectEntity, RestoreEntity):
             self._attr_current_option = state.state
             
         # Push state to controller
-        controller = self.hass.data[DOMAIN][self._entry.entry_id].get("boiler_controller")
+        controller = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {}).get("boiler_controller")
         if controller:
+            was_pending = getattr(controller, "_startup_mode_pending", False)
             old_mode = getattr(controller, "current_mode", "Auto")
+            controller._startup_mode_pending = False
             controller.current_mode = self._attr_current_option
-            if controller.current_mode.lower() == "auto" and old_mode.lower() != "auto":
+            if controller.current_mode.lower() == "auto" and (was_pending or old_mode.lower() != "auto"):
                 controller._create_task(controller._async_apply_current_dp_plan())
-            elif controller.current_mode.lower() == "manual" and old_mode.lower() == "auto":
+            elif controller.current_mode.lower() == "manual" and not was_pending and old_mode.lower() == "auto":
                 controller._create_task(controller._async_shutdown_ems_heaters())
 
     async def async_select_option(self, option: str) -> None:
         """Change the selected option."""
-        old_option = self._attr_current_option
         self._attr_current_option = option
         self.async_write_ha_state()
-        
-        # Instantly push to controller
-        controller = self.hass.data[DOMAIN][self._entry.entry_id].get("boiler_controller")
+
+        # Route through centralized mode handler (deduplicated against state listener)
+        controller = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {}).get("boiler_controller")
         if controller:
-            controller.current_mode = option
-            if option.lower() == "auto":
-                controller._create_task(controller._async_apply_current_dp_plan())
-            elif option.lower() == "manual" and old_option.lower() == "auto":
-                controller._create_task(controller._async_shutdown_ems_heaters())
+            controller._create_task(controller.async_set_system_mode(option))

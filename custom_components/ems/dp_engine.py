@@ -1762,7 +1762,7 @@ def run_unified_dp(
                     _lsh[_ls_date] = _ls_hour
     # Do not mutate config.last_sell_hour_by_date in-place so caller can compare against prior state
 
-    for slot, act, amount in zip(scaled_slots, types_by_slot, amounts_by_slot, strict=False):
+    for idx, (slot, act, amount) in enumerate(zip(scaled_slots, types_by_slot, amounts_by_slot, strict=False)):
         start_usable = usable_energy
         soc_val = max(0.0, min(100.0, config.battery_min_soc + (start_usable / config.battery_capacity * 100.0)))
         expected_trajectory.append(round(soc_val, 2))

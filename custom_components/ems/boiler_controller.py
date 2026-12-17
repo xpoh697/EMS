@@ -24,6 +24,9 @@ from .const import (
     CONF_CWU_SETPOINT_ENTITY,
     CONF_HW_CIRCULATION_PUMP,
     CONF_HW_CIRCULATION_RETURN_TEMP,
+    CONF_THERMOSTAT_SET_TEMP,
+    DEFAULT_THERMOSTAT_SET_TEMP,
+    CONF_BAT_SOC_ENTITY,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -65,6 +68,8 @@ class BoilerController:
         
         # Mode property, will be updated by EmsBoilerModeSelect
         self.current_mode = "Auto"
+        self._startup_mode_pending = False
+        self._actuation_lock = asyncio.Lock()
         
         # Флаги программной отсечки нагрева и перекачки тепла
         self._elec_cutoff_active = False
@@ -78,8 +83,10 @@ class BoilerController:
         self._manual_heating_mode = "GAS"
         self._manual_heating_setpoint = 50.0
         self._manual_pump_dump_active = False
+        self._pump_only_task = None
         self._warm_boiler_bypass_active = False
         self._elec_pump_pumping = False
+        self._last_pump_mode = None
         
         # Capacity and cost settings
         self.gas_capacity = config.get("gas_boiler_capacity", 100)
@@ -181,12 +188,16 @@ class BoilerController:
                 )
             )
 
-        # Применяем план при старте
+        # Применяем план при старте только если select.ems_boiler_mode уже доступен в состоянии HA;
+        # иначе ждём восстановления RestoreEntity в EmsBoilerModeSelect.async_added_to_hass().
         mode_state = self.hass.states.get("select.ems_boiler_mode")
         if mode_state and mode_state.state in ("Auto", "Manual"):
             self.current_mode = mode_state.state
-        if self.current_mode.lower() == "auto":
-            self._create_task(self._async_apply_current_dp_plan())
+            self._startup_mode_pending = False
+            if self.current_mode.lower() == "auto":
+                self._create_task(self._async_apply_current_dp_plan())
+        else:
+            self._startup_mode_pending = True
         
         # 3. Throttling вычислений стоимости (раз в 2 минуты)
         self._unsub_listeners.append(
@@ -260,6 +271,7 @@ class BoilerController:
                 _LOGGER.warning("BoilerController: error turning off calibration heating during shutdown: %s", err)
 
         # 3. Отменяем активные фоновые задачи
+        self._cancel_pump_only_timer()
         tasks_to_cancel = [t for t in self._background_tasks if not t.done()]
         if hasattr(self, "_calibration_task") and self._calibration_task and not self._calibration_task.done():
             tasks_to_cancel.append(self._calibration_task)
@@ -277,7 +289,84 @@ class BoilerController:
 
         self._background_tasks.clear()
         self._calibration_task = None
+        self._pump_only_task = None
         _LOGGER.info("BoilerController: shutdown completed successfully.")
+
+    def _cancel_pump_only_timer(self) -> None:
+        """Cancel pending manual PUMP_ONLY auto-stop timer if not running inside it."""
+        task = getattr(self, "_pump_only_task", None)
+        if task is not None:
+            try:
+                cur_task = asyncio.current_task()
+            except RuntimeError:
+                cur_task = None
+            if not task.done() and task is not cur_task:
+                task.cancel()
+            self._pump_only_task = None
+
+    def _resolve_startup_mode_if_ready(self) -> bool:
+        """Resolve deferred startup mode from select.ems_boiler_mode if still pending."""
+        if not getattr(self, "_startup_mode_pending", False):
+            return True
+        mode_state = self.hass.states.get("select.ems_boiler_mode")
+        if mode_state and mode_state.state in ("Auto", "Manual"):
+            self.current_mode = mode_state.state
+            self._startup_mode_pending = False
+            return True
+        return False
+
+    def _is_active_calibration(self) -> bool:
+        """Return True when an active heating calibration phase is running."""
+        if not self.calibration_sensor:
+            return False
+        cal_state = getattr(self.calibration_sensor, "native_value", None)
+        return cal_state not in ("idle", "overnight_loss", None, "unknown", "unavailable")
+
+    def _is_bypass_open(self) -> bool:
+        """Return True if bypass valve is unconfigured or currently open (STATE_ON)."""
+        if not self.bypass_valve:
+            return True
+        vstate = self.hass.states.get(self.bypass_valve)
+        return vstate is not None and vstate.state == STATE_ON
+
+    def _should_keep_pump_active_outside_cwu(self) -> bool:
+        """Return True if manual heating, Auto DP, or calibration needs the loading pump."""
+        if self._is_active_calibration():
+            cal_phase = str(getattr(self.calibration_sensor, "native_value", "") or "")
+            if "pump" in cal_phase:
+                return True
+        if self.current_mode.lower() == "manual" and self._manual_heating_active:
+            if self._manual_heating_mode in ("GAS_PUMP", "PUMP_ONLY"):
+                return True
+            if self._manual_heating_mode == "ELEC_PUMP" and self._manual_pump_dump_active:
+                return True
+        if self.current_mode.lower() == "auto":
+            applied_mode = str(getattr(self, "_last_pump_mode", "") or "").upper()
+            if applied_mode:
+                if applied_mode == "ELEC_PUMP":
+                    return bool(self._elec_pump_pumping)
+                return "PUMP" in applied_mode
+            dp_state = self.hass.states.get("sensor.boiler_dp")
+            curr_mode = dp_state.state.upper() if dp_state and dp_state.state else "IDLE"
+            if "GAS" in curr_mode and getattr(self, "_gas_heating_delayed", False):
+                return False
+            if curr_mode == "ELEC_PUMP":
+                return bool(self._elec_pump_pumping)
+            if "PUMP" in curr_mode:
+                return True
+        return False
+
+    @staticmethod
+    def _state_power_to_watts(state) -> float | None:
+        """Convert power entity state to Watts using unit_of_measurement."""
+        if not state or state.state in (None, "unknown", "unavailable"):
+            return None
+        try:
+            val = float(state.state)
+        except (ValueError, TypeError):
+            return None
+        unit = str(state.attributes.get("unit_of_measurement") or "").strip().lower()
+        return val * 1000.0 if unit in ("kw", "квт") else val
         
     def _update_cutoff_states(self):
         """Обновление флагов отсечки нагрева и перекачки с учетом гистерезиса и режима Fail-Safe."""
@@ -364,10 +453,13 @@ class BoilerController:
 
     async def _async_pump_only_timer(self):
         """Auto stop manual PUMP_ONLY mode after 15 minutes."""
-        await asyncio.sleep(900)
-        if self._manual_heating_active and self._manual_heating_mode == "PUMP_ONLY":
-            _LOGGER.info("EMS Boiler Controller: Manual PUMP_ONLY timeout reached. Stopping.")
-            await self.async_stop_manual_heating()
+        try:
+            await asyncio.sleep(900)
+            if self._manual_heating_active and self._manual_heating_mode == "PUMP_ONLY":
+                _LOGGER.info("EMS Boiler Controller: Manual PUMP_ONLY timeout reached. Stopping.")
+                await self.async_stop_manual_heating()
+        except asyncio.CancelledError:
+            return
 
     async def _async_temp_changed(self, event):
         """Обработка изменения температуры бойлеров."""
@@ -405,6 +497,12 @@ class BoilerController:
         if not temp_changed:
             return
 
+        if not self._resolve_startup_mode_if_ready():
+            return
+
+        if self._is_active_calibration():
+            return
+
         if self.current_mode.lower() == "auto":
             await self._async_apply_current_dp_plan()
         elif self.current_mode.lower() == "manual" and self._manual_heating_active:
@@ -417,13 +515,15 @@ class BoilerController:
             t_min_idle = float(self.config.get("thermostat_set_temp", 40.0))
             warm_diff_idle = float(self.config.get(CONF_BOILER_WARM_DIFF, DEFAULT_BOILER_WARM_DIFF))
             idle_bypass = "ON" if (t_elec_idle is not None and t_elec_idle >= (t_min_idle - warm_diff_idle)) else "OFF"
-            await self._async_set_boiler_mode("IDLE", idle_bypass)
+            await self._async_set_boiler_mode("IDLE", idle_bypass, expected_mode="manual_idle")
 
     async def async_start_manual_heating(self, mode: str, setpoint: float):
         """Запуск ручного цикла нагрева с жесткой валидацией на бэкенде."""
         if self.current_mode.lower() != "manual":
             raise HomeAssistantError("Cannot start manual heating: system mode is not Manual.")
-            
+        if self._is_active_calibration():
+            raise HomeAssistantError("Cannot start manual heating: boiler calibration is active.")
+
         valid_modes = ["GAS", "GAS_PUMP", "ELEC", "ELEC_PUMP", "PUMP_ONLY"]
         if mode not in valid_modes:
             raise HomeAssistantError(f"Invalid manual heating mode: {mode}")
@@ -441,67 +541,100 @@ class BoilerController:
                 f"Setpoint {val_setpoint:.1f}°C is out of bounds [{t_min:.1f} - {t_max:.1f}] for mode {mode}."
             )
 
-        self._manual_heating_active = True
-        self._manual_heating_mode = mode
-        self._manual_heating_setpoint = val_setpoint
-        self._manual_pump_dump_active = False
+        async with self._actuation_lock:
+            if self.current_mode.lower() != "manual":
+                raise HomeAssistantError("Cannot start manual heating: system mode is not Manual.")
+            if self._is_active_calibration():
+                raise HomeAssistantError("Cannot start manual heating: boiler calibration is active.")
 
-        _LOGGER.info("EMS Boiler Controller: Starting manual heating cycle. Mode: %s, Setpoint: %.1f°C", mode, val_setpoint)
-        
-        # Trigger immediate actuation
-        await self._async_apply_manual_heating()
+            self._cancel_pump_only_timer()
+            self._manual_heating_active = True
+            self._manual_heating_mode = mode
+            self._manual_heating_setpoint = val_setpoint
+            self._manual_pump_dump_active = False
+
+            _LOGGER.info("EMS Boiler Controller: Starting manual heating cycle. Mode: %s, Setpoint: %.1f°C", mode, val_setpoint)
+
+            # Trigger immediate actuation inside lock
+            await self._async_apply_manual_heating_unlocked()
+
         self.hass.bus.async_fire("ems_manual_heating_updated")
-        
-        if mode == "PUMP_ONLY":
-            self._create_task(self._async_pump_only_timer())
 
-    async def async_stop_manual_heating(self):
-        """Остановка ручного цикла нагрева и принудительное отключение нагревателей."""
+        if mode == "PUMP_ONLY" and self._manual_heating_active:
+            self._pump_only_task = self._create_task(self._async_pump_only_timer())
+
+    async def _async_stop_manual_heating_unlocked(self):
+        """Остановка ручного цикла нагрева и принудительное отключение нагревателей (без захвата лока)."""
+        self._cancel_pump_only_timer()
         if not self._manual_heating_active:
             return
-            
+
         self._manual_heating_active = False
+        self._manual_pump_dump_active = False
         _LOGGER.info("EMS Boiler Controller: Stopping manual heating cycle.")
-        
+
         self._is_applying_dp_plan = True
         try:
             if self.elec_heater:
-                await self.hass.services.async_call(
-                    SWITCH_DOMAIN,
-                    SERVICE_TURN_OFF,
-                    {ATTR_ENTITY_ID: self.elec_heater}
-                )
+                try:
+                    await self.hass.services.async_call(
+                        SWITCH_DOMAIN,
+                        SERVICE_TURN_OFF,
+                        {ATTR_ENTITY_ID: self.elec_heater}
+                    )
+                except Exception as ex:
+                    _LOGGER.error("Error turning off electric heater during manual stop: %s", ex)
+                finally:
+                    self._turned_on_by_ems[self.elec_heater] = False
             if self.gas_climate:
-                await self.hass.services.async_call(
-                    CLIMATE_DOMAIN,
-                    "set_hvac_mode",
-                    {ATTR_ENTITY_ID: self.gas_climate, "hvac_mode": "off"}
-                )
+                try:
+                    await self.hass.services.async_call(
+                        CLIMATE_DOMAIN,
+                        "set_hvac_mode",
+                        {ATTR_ENTITY_ID: self.gas_climate, "hvac_mode": "off"}
+                    )
+                except Exception as ex:
+                    _LOGGER.error("Error turning off gas climate during manual stop: %s", ex)
+                finally:
+                    self._turned_on_by_ems[self.gas_climate] = False
             if self.pump:
-                await self.hass.services.async_call(
-                    SWITCH_DOMAIN,
-                    SERVICE_TURN_OFF,
-                    {ATTR_ENTITY_ID: self.pump}
-                )
-            
-            # Reset ownership flags for stopped manual devices
-            for entity_id in [self.elec_heater, self.pump, self.gas_climate]:
-                if entity_id:
-                    self._turned_on_by_ems[entity_id] = False
-        except Exception as ex:
-            _LOGGER.error("Error shutting down manual heating devices: %s", ex)
+                try:
+                    await self.hass.services.async_call(
+                        SWITCH_DOMAIN,
+                        SERVICE_TURN_OFF,
+                        {ATTR_ENTITY_ID: self.pump}
+                    )
+                except Exception as ex:
+                    _LOGGER.error("Error turning off circulation pump during manual stop: %s", ex)
+                finally:
+                    self._turned_on_by_ems[self.pump] = False
         finally:
             self._is_applying_dp_plan = False
-            
+
         self.hass.bus.async_fire("ems_manual_heating_updated")
+
+    async def async_stop_manual_heating(self):
+        """Остановка ручного цикла нагрева и принудительное отключение нагревателей."""
+        async with self._actuation_lock:
+            await self._async_stop_manual_heating_unlocked()
 
     async def _async_apply_manual_heating(self):
         """Выполнение ручного цикла нагрева в зависимости от выбранного режима."""
+        async with self._actuation_lock:
+            await self._async_apply_manual_heating_unlocked()
+
+    async def _async_apply_manual_heating_unlocked(self):
+        """Выполнение ручного цикла нагрева (без захвата лока)."""
+        if self._is_active_calibration():
+            return
+
         if not self._manual_heating_active:
             return
 
         if self.current_mode.lower() != "manual":
             self._manual_heating_active = False
+            self._manual_pump_dump_active = False
+            self._cancel_pump_only_timer()
             return
 
         mode = self._manual_heating_mode
@@ -515,18 +648,17 @@ class BoilerController:
 
         if temp is not None and temp >= setpoint:
             _LOGGER.info("EMS Boiler Controller: Manual heating cycle complete (%.1f >= %.1f). Stopping.", temp, setpoint)
-            await self.async_stop_manual_heating()
+            await self._async_stop_manual_heating_unlocked()
             return
 
         # Fail-Safe при потере связи
         if temp is None:
             _LOGGER.warning("EMS Boiler Controller: Temperature sensor is unavailable during manual heating. Safety shutdown.")
-            await self.async_stop_manual_heating()
+            await self._async_stop_manual_heating_unlocked()
             return
 
         self._is_applying_dp_plan = True
         try:
-            # 2. Управление байпасом: GAS -> OFF (закрыт), остальные -> ON (открыт)
             # 2. Управление байпасом: GAS -> OFF (закрыт), остальные -> ON (открыт)
             target_bypass = "OFF" if mode == "GAS" else "ON"
             if self.bypass_valve:
@@ -1046,12 +1178,9 @@ class BoilerController:
             # Дополнительная проверка мощности ТЭНа, если переключатель выключен, но мощность идет
             if self.elec_power:
                 pow_state = self.hass.states.get(self.elec_power)
-                if pow_state and pow_state.state not in (None, "unknown", "unavailable"):
-                    try:
-                        if float(pow_state.state) > 50.0:
-                            return True
-                    except (ValueError, TypeError):
-                        pass
+                pow_watts = self._state_power_to_watts(pow_state)
+                if pow_watts is not None and pow_watts > 50.0:
+                    return True
         if self.gas_climate:
             state = self.hass.states.get(self.gas_climate)
             if state:
@@ -1401,9 +1530,9 @@ class BoilerController:
                 else:
                     elapsed_h = 0.0
 
+                key = self._get_bracket_key(bracket_top, bracket_bottom)
                 if elapsed_h >= 0.1 and not state["discarded"]:  # >= 6 минут в брэкете
                     rate = round(5.0 / elapsed_h, 4)  # °C/h
-                    key  = self._get_bracket_key(bracket_top, bracket_bottom)
                     old_rate_raw = standby.get(boiler, {}).get(key, 0.0)
                     old_rate = old_rate_raw.get("value", 0.0) if isinstance(old_rate_raw, dict) else float(old_rate_raw or 0.0)
                     new_rate = self._apply_ema(old_rate, rate)
@@ -1549,6 +1678,11 @@ class BoilerController:
                     "Gas boiler climate entity (gas_boiler_climate) is required for elec_with_pump phase."
                 )
 
+        # Останавливаем активный ручной нагрев перед запуском калибровки
+        if self._manual_heating_active:
+            _LOGGER.info("EMS Boiler Controller: Stopping active manual heating before starting calibration phase %s.", phase)
+            await self.async_stop_manual_heating()
+
         # Проверка и сбор показаний на старте
         try:
             baseline = self._get_baseline_readings(phase)
@@ -1626,15 +1760,23 @@ class BoilerController:
             t_start = cal_data["t_start"]
             attempt_failed = False
             attempt_failed_reason = ""
-            
-            if "pump" in phase:
-                duration_minutes = cal_data.get("heating_duration_minutes") or 5
-                duration = duration_minutes * 60
-                _LOGGER.info("Starting active calibration phase: %s (Attempt %d/%d). Baseline Temp: %s°C, Duration: %ss", phase, attempt, max_attempts, t_start, duration)
-                await self._actuate_heating(phase, turn_on=True, target_temp=80.0)
-                
-                elapsed = 0
-                try:
+            if "gas" in phase:
+                t_max_boiler = min(float(self.config.get("gas_boiler_max_temp", 50.0)), 85.0)
+            else:
+                t_max_boiler = min(float(self.config.get("elec_boiler_max_temp", 70.0)), 85.0)
+
+            try:
+                if "pump" in phase:
+                    duration_minutes = cal_data.get("heating_duration_minutes") or 5
+                    duration = duration_minutes * 60
+                    _LOGGER.info(
+                        "Starting active calibration phase: %s (Attempt %d/%d). Baseline Temp: %s°C, Max Temp: %.1f°C, Duration: %ss",
+                        phase, attempt, max_attempts, t_start, t_max_boiler, duration
+                    )
+                    await self._actuate_heating(phase, turn_on=True, target_temp=t_max_boiler)
+
+                    elapsed = 0
+                    none_temp_count = 0
                     cal_data["status_desc"] = f"Нагрев {duration_minutes} мин (Попытка {attempt}/{max_attempts})"
                     cal_data["time_left"] = duration
                     self.calibration_sensor.set_calibration_state(phase, cal_data)
@@ -1649,8 +1791,29 @@ class BoilerController:
                                     cal_data["power_readings"] = []
                                 cal_data["power_readings"].append(p_val)
                         t_curr = self._get_system_temp()
+                        t_boiler = self._get_gas_temp() if "gas" in phase else self._get_elec_temp()
                         _LOGGER.info("[%s Attempt %d] Heating... Elapsed: %ss/%ss, Temp: %s°C", phase, attempt, elapsed, duration, t_curr)
-                        
+
+                        if (t_boiler is not None and t_boiler >= t_max_boiler) or (t_curr is not None and t_curr >= t_max_boiler):
+                            _LOGGER.warning(
+                                "Calibration phase %s reached safety max temperature (boiler=%s°C, system=%s°C >= %.1f°C). Stopping heating immediately.",
+                                phase, t_boiler, t_curr, t_max_boiler,
+                            )
+                            break
+
+                        if t_curr is None or t_boiler is None:
+                            none_temp_count += 1
+                            if none_temp_count >= 3:
+                                _LOGGER.error(
+                                    "Calibration phase %s aborted: temperature sensor unavailable for %d consecutive checks.",
+                                    phase, none_temp_count,
+                                )
+                                attempt_failed = True
+                                attempt_failed_reason = "sensor_unavailable"
+                                break
+                        else:
+                            none_temp_count = 0
+
                         # Проверка на прерывание водозабором или насосом ГВС
                         if self.config.get(CONF_CALIBRATION_TYPE, "manual") == "auto":
                             if self._is_water_flowing() or self._is_gvs_pump_active():
@@ -1658,24 +1821,23 @@ class BoilerController:
                                 attempt_failed = True
                                 attempt_failed_reason = "water_draw_or_gvs_pump"
                                 break
-                        
+
                         cal_data["status_desc"] = f"Нагрев {duration_minutes} мин (Попытка {attempt}/{max_attempts})"
                         cal_data["time_left"] = max(0, duration - elapsed)
                         self.calibration_sensor.set_calibration_state(phase, cal_data)
-                except Exception as ex:
-                    _LOGGER.error("Error during calibration heating loop: %s", ex)
-                    attempt_failed = True
-                    attempt_failed_reason = "exception"
-            else:
-                # Одиночные фазы без насоса
-                delta = cal_data.get("target_temperature_delta") or 12.0
-                t_target = t_start + delta
-                _LOGGER.info("Starting active calibration phase: %s (Attempt %d/%d). Baseline Temp: %s°C, Target Temp: %s°C", phase, attempt, max_attempts, t_start, t_target)
-                await self._actuate_heating(phase, turn_on=True, target_temp=t_target)
-                
-                timeout = 5400  # 90 минут
-                elapsed = 0
-                try:
+                else:
+                    # Одиночные фазы без насоса
+                    delta = cal_data.get("target_temperature_delta") or 12.0
+                    t_target = min(t_start + delta, t_max_boiler)
+                    _LOGGER.info(
+                        "Starting active calibration phase: %s (Attempt %d/%d). Baseline Temp: %s°C, Target Temp: %.1f°C (Max: %.1f°C)",
+                        phase, attempt, max_attempts, t_start, t_target, t_max_boiler
+                    )
+                    await self._actuate_heating(phase, turn_on=True, target_temp=t_target)
+
+                    timeout = 5400  # 90 минут
+                    elapsed = 0
+                    none_temp_count = 0
                     cal_data["status_desc"] = f"Нагрев до {t_target:.1f}°C (Попытка {attempt}/{max_attempts})"
                     cal_data["time_left"] = None
                     self.calibration_sensor.set_calibration_state(phase, cal_data)
@@ -1689,25 +1851,38 @@ class BoilerController:
                                 if "power_readings" not in cal_data:
                                     cal_data["power_readings"] = []
                                 cal_data["power_readings"].append(p_val)
-                        
+
                         if "gas" in phase:
                             t_curr = self._get_gas_temp()
                         else:
                             t_curr = self._get_elec_temp()
-                            
-                        _LOGGER.info("[%s Attempt %d] Heating... Elapsed: %ss/%ss, Temp: %s°C, Target: %s°C", phase, attempt, elapsed, timeout, t_curr, t_target)
-                        
+
+                        _LOGGER.info("[%s Attempt %d] Heating... Elapsed: %ss/%ss, Temp: %s°C, Target: %.1f°C", phase, attempt, elapsed, timeout, t_curr, t_target)
+
+                        if t_curr is None:
+                            none_temp_count += 1
+                            if none_temp_count >= 3:
+                                _LOGGER.error(
+                                    "Calibration phase %s aborted: temperature sensor unavailable for %d consecutive checks.",
+                                    phase, none_temp_count,
+                                )
+                                attempt_failed = True
+                                attempt_failed_reason = "sensor_unavailable"
+                                break
+                        else:
+                            none_temp_count = 0
+
                         if self.config.get(CONF_CALIBRATION_TYPE, "manual") == "auto":
                             if self._is_water_flowing() or self._is_gvs_pump_active():
                                 _LOGGER.warning("[%s Attempt %d] Water draw or GVS pump active during heating. Retrying...", phase, attempt)
                                 attempt_failed = True
                                 attempt_failed_reason = "water_draw_or_gvs_pump"
                                 break
-                                
+
                         cal_data["status_desc"] = f"Нагрев до {t_target:.1f}°C (Попытка {attempt}/{max_attempts})"
                         cal_data["time_left"] = None
                         self.calibration_sensor.set_calibration_state(phase, cal_data)
-                        
+
                         if t_curr is not None and t_curr >= t_target:
                             break
                     else:
@@ -1715,13 +1890,19 @@ class BoilerController:
                             _LOGGER.error("Calibration phase %s aborted: safety timeout (90 min) reached.", phase)
                             attempt_failed = True
                             attempt_failed_reason = "timeout"
-                except Exception as ex:
-                    _LOGGER.error("Error during calibration heating loop: %s", ex)
-                    attempt_failed = True
-                    attempt_failed_reason = "exception"
-
-            # Выключаем нагрев
-            await self._actuate_heating(phase, turn_on=False)
+            except asyncio.CancelledError:
+                _LOGGER.info("Calibration heating phase %s cancelled; ensuring heaters are turned OFF.", phase)
+                raise
+            except Exception as ex:
+                _LOGGER.error("Error during calibration heating loop: %s", ex)
+                attempt_failed = True
+                attempt_failed_reason = "exception"
+            finally:
+                # Гарантированно выключаем нагрев при любом исходе (в т.ч. CancelledError / исключение при turn_on=True)
+                try:
+                    await self._actuate_heating(phase, turn_on=False)
+                except Exception as off_ex:
+                    _LOGGER.error("Error turning off heating in calibration finally block (%s): %s", phase, off_ex)
 
             if attempt_failed:
                 if attempt_failed_reason == "water_draw_or_gvs_pump" and attempt < max_attempts:
@@ -1911,19 +2092,14 @@ class BoilerController:
     # Helpers: Readings and Actuation
     # =========================================================================
     def _get_elec_power(self) -> float | None:
-        """Получить показания мгновенной мощности ТЭНа."""
+        """Получить показания мгновенной мощности ТЭНа в кВт."""
         if not self.elec_power:
             return None
         state = self.hass.states.get(self.elec_power)
-        if state is None or state.state in ("unknown", "unavailable"):
+        watts = self._state_power_to_watts(state)
+        if watts is None:
             return None
-        try:
-            val = float(state.state)
-            if val > 15.0:
-                val /= 1000.0
-            return val
-        except (ValueError, TypeError):
-            return None
+        return watts / 1000.0
 
     def _get_baseline_readings(self, phase: str) -> dict:
         """Сбор базовых параметров перед калибровкой с жесткой проверкой ошибок."""
@@ -1961,6 +2137,11 @@ class BoilerController:
         return readings
 
     async def _actuate_heating(self, phase: str, turn_on: bool, target_temp: float = None):
+        """Включение или выключение исполнительных механизмов в зависимости от фазы (с блокировкой)."""
+        async with self._actuation_lock:
+            await self._actuate_heating_unlocked(phase, turn_on, target_temp=target_temp)
+
+    async def _actuate_heating_unlocked(self, phase: str, turn_on: bool, target_temp: float = None):
         """Включение или выключение исполнительных механизмов в зависимости от фазы."""
         if "gas" in phase:
             if not self.gas_climate:
@@ -1989,20 +2170,28 @@ class BoilerController:
                     )
                     self._turned_on_by_ems[self.pump] = True
             else:
-                # Гасим нагрев
-                await self.hass.services.async_call(
-                    CLIMATE_DOMAIN,
-                    "set_hvac_mode",
-                    {ATTR_ENTITY_ID: self.gas_climate, "hvac_mode": "off"}
-                )
-                self._turned_on_by_ems[self.gas_climate] = False
-                if self.pump:
+                # Гасим нагрев (отдельный try/except для каждого актуатора)
+                try:
                     await self.hass.services.async_call(
-                        SWITCH_DOMAIN,
-                        SERVICE_TURN_OFF,
-                        {ATTR_ENTITY_ID: self.pump}
+                        CLIMATE_DOMAIN,
+                        "set_hvac_mode",
+                        {ATTR_ENTITY_ID: self.gas_climate, "hvac_mode": "off"}
                     )
-                    self._turned_on_by_ems[self.pump] = False
+                except Exception as ex:
+                    _LOGGER.error("Error turning off gas climate in _actuate_heating: %s", ex)
+                finally:
+                    self._turned_on_by_ems[self.gas_climate] = False
+                if self.pump:
+                    try:
+                        await self.hass.services.async_call(
+                            SWITCH_DOMAIN,
+                            SERVICE_TURN_OFF,
+                            {ATTR_ENTITY_ID: self.pump}
+                        )
+                    except Exception as ex:
+                        _LOGGER.error("Error turning off circulation pump in _actuate_heating (gas): %s", ex)
+                    finally:
+                        self._turned_on_by_ems[self.pump] = False
         else:  # elec
             if not self.elec_heater:
                 return
@@ -2033,20 +2222,28 @@ class BoilerController:
                     )
                     self._turned_on_by_ems[self.pump] = True
             else:
-                # Выключаем ТЭН
-                await self.hass.services.async_call(
-                    SWITCH_DOMAIN,
-                    SERVICE_TURN_OFF,
-                    {ATTR_ENTITY_ID: self.elec_heater}
-                )
-                self._turned_on_by_ems[self.elec_heater] = False
-                if self.pump:
+                # Выключаем ТЭН и насос (отдельный try/except для каждого актуатора)
+                try:
                     await self.hass.services.async_call(
                         SWITCH_DOMAIN,
                         SERVICE_TURN_OFF,
-                        {ATTR_ENTITY_ID: self.pump}
+                        {ATTR_ENTITY_ID: self.elec_heater}
                     )
-                    self._turned_on_by_ems[self.pump] = False
+                except Exception as ex:
+                    _LOGGER.error("Error turning off electric heater in _actuate_heating: %s", ex)
+                finally:
+                    self._turned_on_by_ems[self.elec_heater] = False
+                if self.pump:
+                    try:
+                        await self.hass.services.async_call(
+                            SWITCH_DOMAIN,
+                            SERVICE_TURN_OFF,
+                            {ATTR_ENTITY_ID: self.pump}
+                        )
+                    except Exception as ex:
+                        _LOGGER.error("Error turning off circulation pump in _actuate_heating (elec): %s", ex)
+                    finally:
+                        self._turned_on_by_ems[self.pump] = False
                 # Примечание: байпасный клапан оставляем в покое (не перекрываем насильно)
 
     # Вспомогательные геттеры физических сенсоров
@@ -2074,7 +2271,7 @@ class BoilerController:
         if not self.gas_climate:
             return None
         state = self.hass.states.get(self.gas_climate)
-        if state and state.attributes.get("current_temperature") is not None:
+        if state and state.state not in (None, "unknown", "unavailable") and state.attributes.get("current_temperature") is not None:
             try:
                 return float(state.attributes.get("current_temperature"))
             except (ValueError, TypeError):
@@ -2211,16 +2408,47 @@ class BoilerController:
     async def _async_system_mode_changed(self, event):
         """Handle system mode selection changes (Auto/Manual)."""
         new_state = event.data.get("new_state")
-        if new_state:
+        if new_state and new_state.state in ("Auto", "Manual"):
+            await self.async_set_system_mode(new_state.state)
+
+    async def async_set_system_mode(self, new_mode: str) -> None:
+        """Centralized serialized handler for Auto <-> Manual system mode transitions."""
+        if not new_mode or new_mode not in ("Auto", "Manual"):
+            return
+
+        should_apply_auto = False
+        async with self._actuation_lock:
             old_mode = getattr(self, "current_mode", "Auto")
-            self.current_mode = new_state.state
-            if self.current_mode.lower() == "auto":
-                await self._async_apply_current_dp_plan()
-            elif self.current_mode.lower() == "manual" and old_mode.lower() == "auto":
-                await self._async_shutdown_ems_heaters()
+            was_pending = getattr(self, "_startup_mode_pending", False)
+            self._startup_mode_pending = False
+            if not was_pending and old_mode == new_mode:
+                return
+            self.current_mode = new_mode
+
+            if new_mode.lower() == "auto":
+                self._manual_heating_active = False
+                self._manual_pump_dump_active = False
+                self._cancel_pump_only_timer()
+                should_apply_auto = True
+            elif new_mode.lower() == "manual" and old_mode.lower() == "auto":
+                self._elec_pump_pumping = False
+                self._warm_boiler_bypass_active = False
+                if not was_pending:
+                    await self._async_shutdown_ems_heaters_unlocked()
+
+        if should_apply_auto:
+            await self._async_apply_current_dp_plan()
 
     async def _async_shutdown_ems_heaters(self):
         """Безопасное отключение нагревателей, включенных автоматикой EMS, при переходе в Manual."""
+        async with self._actuation_lock:
+            await self._async_shutdown_ems_heaters_unlocked()
+
+    async def _async_shutdown_ems_heaters_unlocked(self):
+        """Безопасное отключение нагревателей и насоса EMS (без захвата лока)."""
+        self._elec_pump_pumping = False
+        self._warm_boiler_bypass_active = False
+        self._last_pump_mode = None
         if self._manual_heating_active:
             return
 
@@ -2253,6 +2481,20 @@ class BoilerController:
                 _LOGGER.warning("Error turning off electric heater on Manual switch: %s", ex)
             finally:
                 self._turned_on_by_ems[self.elec_heater] = False
+
+        if self.pump and not getattr(self, "_cwu_active", False):
+            try:
+                await self._async_control_actuator(
+                    self.pump,
+                    SWITCH_DOMAIN,
+                    SERVICE_TURN_OFF,
+                    STATE_OFF,
+                    "EMS Boiler Controller (Auto->Manual Pump Shutdown)"
+                )
+            except Exception as ex:
+                _LOGGER.warning("Error turning off circulation pump on Manual switch: %s", ex)
+            finally:
+                self._turned_on_by_ems[self.pump] = False
 
     async def _async_people_home_changed(self, event) -> None:
         """Handle presence sensor state change."""
@@ -2301,6 +2543,10 @@ class BoilerController:
     async def _async_apply_current_dp_plan(self):
         """Apply current DP plan recommended actions to physical hardware if in Auto mode."""
         self._update_water_flow_stats()
+        if not self._resolve_startup_mode_if_ready():
+            return
+        if self._is_active_calibration():
+            return
         if getattr(self, "_first_run", True):
             self._first_run = False
             dp_state = self.hass.states.get("sensor.boiler_dp")
@@ -2421,330 +2667,371 @@ class BoilerController:
         if not self.cwu_request_entity:
             return
 
-        req_state = self.hass.states.get(self.cwu_request_entity)
-        if not req_state:
-            return
-
-        is_cwu_requested = req_state.state in (STATE_ON, "true", "home", "on")
-
-        if is_cwu_requested:
-            # If this pulse request was already completed, do NOT run again until entity turns OFF first
-            if getattr(self, "_cwu_completed_for_request", False):
+        async with self._actuation_lock:
+            req_state = self.hass.states.get(self.cwu_request_entity)
+            if not req_state:
                 return
 
-            return_temp = None
-            if self.hw_circulation_return_temp:
-                ret_state = self.hass.states.get(self.hw_circulation_return_temp)
-                if ret_state and ret_state.state not in ("unknown", "unavailable", None):
-                    try:
-                        return_temp = float(ret_state.state)
-                    except (ValueError, TypeError):
-                        pass
+            is_cwu_requested = req_state.state in (STATE_ON, "true", "home", "on")
 
-            setpoint_temp = None
-            if self.cwu_setpoint_entity:
-                sp_state = self.hass.states.get(self.cwu_setpoint_entity)
-                if sp_state and sp_state.state not in ("unknown", "unavailable", None):
-                    try:
-                        setpoint_temp = float(sp_state.state)
-                    except (ValueError, TypeError):
-                        pass
+            if is_cwu_requested:
+                # If this pulse request was already completed, do NOT run again until entity turns OFF first
+                if getattr(self, "_cwu_completed_for_request", False):
+                    return
 
-            if return_temp is not None and setpoint_temp is not None:
-                threshold_on = setpoint_temp - 2.0
-                threshold_off = setpoint_temp - 0.5
-                now = dt_util.now()
+                return_temp = None
+                if self.hw_circulation_return_temp:
+                    ret_state = self.hass.states.get(self.hw_circulation_return_temp)
+                    if ret_state and ret_state.state not in ("unknown", "unavailable", None):
+                        try:
+                            return_temp = float(ret_state.state)
+                        except (ValueError, TypeError):
+                            pass
 
-                # Single-pulse maximum run time: 10 minutes (600 seconds)
-                cwu_start = getattr(self, "_cwu_start_time", None)
-                is_timeout = False
-                if cwu_start and (now - cwu_start).total_seconds() >= 600:
-                    is_timeout = True
+                setpoint_temp = None
+                if self.cwu_setpoint_entity:
+                    sp_state = self.hass.states.get(self.cwu_setpoint_entity)
+                    if sp_state and sp_state.state not in ("unknown", "unavailable", None):
+                        try:
+                            setpoint_temp = float(sp_state.state)
+                        except (ValueError, TypeError):
+                            pass
 
-                # Check minimum boiler water temperature (do not run CWU if boilers are cold)
-                t_elec_val = float(self._get_elec_temp()) if self._get_elec_temp() is not None else 0.0
-                t_gas_val = float(self._get_gas_temp()) if self._get_gas_temp() is not None else 0.0
-                max_boiler_temp = max(t_elec_val, t_gas_val)
+                if return_temp is not None and setpoint_temp is not None:
+                    threshold_on = setpoint_temp - 2.0
+                    threshold_off = setpoint_temp - 0.5
+                    now = dt_util.now()
 
-                if getattr(self, "_cwu_active", False):
-                    # Currently ACTIVE -> check if we should deactivate
-                    if return_temp >= threshold_off or is_timeout:
-                        self._cwu_active = False
-                        self._cwu_start_time = None
-                        self._cwu_completed_for_request = True
-                        reason = "10-minute pulse timeout reached" if is_timeout else f"return temp ({return_temp:.1f}°C) >= target ({threshold_off:.1f}°C)"
-                        _LOGGER.info(
-                            "EMS Boiler Controller: Deactivating CWU recirculation pump and boiler loading pump (%s). Turning off CWU request entity.",
-                            reason
-                        )
-                        if self.hw_circulation_pump:
-                            await self._async_control_actuator(
-                                self.hw_circulation_pump,
-                                SWITCH_DOMAIN,
-                                SERVICE_TURN_OFF,
-                                STATE_OFF,
-                                "EMS Boiler Controller (CWU Circulation Pump)"
+                    # Single-pulse maximum run time: 10 minutes (600 seconds)
+                    cwu_start = getattr(self, "_cwu_start_time", None)
+                    is_timeout = False
+                    if cwu_start and (now - cwu_start).total_seconds() >= 600:
+                        is_timeout = True
+
+                    # Check minimum boiler water temperature (do not run CWU if boilers are cold)
+                    t_elec_val = float(self._get_elec_temp()) if self._get_elec_temp() is not None else 0.0
+                    t_gas_val = float(self._get_gas_temp()) if self._get_gas_temp() is not None else 0.0
+                    max_boiler_temp = max(t_elec_val, t_gas_val)
+
+                    if getattr(self, "_cwu_active", False):
+                        # Currently ACTIVE -> check if we should deactivate
+                        if return_temp >= threshold_off or is_timeout:
+                            self._cwu_active = False
+                            self._cwu_start_time = None
+                            self._cwu_completed_for_request = True
+                            reason = "10-minute pulse timeout reached" if is_timeout else f"return temp ({return_temp:.1f}°C) >= target ({threshold_off:.1f}°C)"
+                            _LOGGER.info(
+                                "EMS Boiler Controller: Deactivating CWU recirculation pump and boiler loading pump (%s). Turning off CWU request entity.",
+                                reason
                             )
-                        if self.cwu_request_entity:
-                            req_domain = self.cwu_request_entity.split(".")[0]
-                            await self._async_control_actuator(
-                                self.cwu_request_entity,
-                                req_domain,
-                                SERVICE_TURN_OFF,
-                                STATE_OFF,
-                                "EMS Boiler Controller (CWU Request Entity)"
-                            )
-                        dp_state = self.hass.states.get("sensor.boiler_dp")
-                        curr_mode = dp_state.state.upper() if dp_state else "IDLE"
-                        if "PUMP" not in curr_mode and self.pump:
-                            await self._async_control_actuator(
-                                self.pump,
-                                SWITCH_DOMAIN,
-                                SERVICE_TURN_OFF,
-                                STATE_OFF,
-                                "EMS Boiler Controller (Boiler Loading Pump)"
-                            )
-                    else:
-                        # Keep running CWU recirculation pump and boiler loading pump
-                        if self.hw_circulation_pump:
-                            await self._async_control_actuator(
-                                self.hw_circulation_pump,
-                                SWITCH_DOMAIN,
-                                SERVICE_TURN_ON,
-                                STATE_ON,
-                                "EMS Boiler Controller (CWU Circulation Pump)"
-                            )
-                        if self.pump:
-                            await self._async_control_actuator(
-                                self.pump,
-                                SWITCH_DOMAIN,
-                                SERVICE_TURN_ON,
-                                STATE_ON,
-                                "EMS Boiler Controller (Boiler Loading Pump)"
-                            )
-                else:
-                    # Currently INACTIVE -> check if we should activate new pulse
-                    if return_temp < threshold_on and max_boiler_temp >= threshold_on:
-                        self._cwu_active = True
-                        self._cwu_start_time = now
-                        _LOGGER.info(
-                            "EMS Boiler Controller: CWU request pulse started. Return temp (%.1f°C) < threshold (%.1f°C). "
-                            "Activating CWU recirculation pump and boiler loading pump for max 10 minutes.",
-                            return_temp, threshold_on
-                        )
-                        if self.hw_circulation_pump:
-                            await self._async_control_actuator(
-                                self.hw_circulation_pump,
-                                SWITCH_DOMAIN,
-                                SERVICE_TURN_ON,
-                                STATE_ON,
-                                "EMS Boiler Controller (CWU Circulation Pump)"
-                            )
-                        if self.pump:
-                            await self._async_control_actuator(
-                                self.pump,
-                                SWITCH_DOMAIN,
-                                SERVICE_TURN_ON,
-                                STATE_ON,
-                                "EMS Boiler Controller (Boiler Loading Pump)"
-                            )
-        else:
-            # Request entity turned OFF -> reset pulse completed flag
-            self._cwu_completed_for_request = False
-            if getattr(self, "_cwu_active", False):
-                self._cwu_active = False
-                self._cwu_start_time = None
-                _LOGGER.info(
-                    "EMS Boiler Controller: CWU request turned OFF. Deactivating CWU recirculation pump and boiler loading pump."
-                )
-                if self.hw_circulation_pump:
-                    await self._async_control_actuator(
-                        self.hw_circulation_pump,
-                        SWITCH_DOMAIN,
-                        SERVICE_TURN_OFF,
-                        STATE_OFF,
-                        "EMS Boiler Controller (CWU Circulation Pump)"
-                    )
-                dp_state = self.hass.states.get("sensor.boiler_dp")
-                curr_mode = dp_state.state.upper() if dp_state else "IDLE"
-                if "PUMP" not in curr_mode and self.pump:
-                    await self._async_control_actuator(
-                        self.pump,
-                        SWITCH_DOMAIN,
-                        SERVICE_TURN_OFF,
-                        STATE_OFF,
-                        "EMS Boiler Controller (Boiler Loading Pump)"
-                    )
-
-    async def _async_set_boiler_mode(self, mode: str, recommended_bypass: str):
-        """Turn on/off actuators based on mode and recommended bypass."""
-        self._is_applying_dp_plan = True
-        try:
-            # Обновляем флаги программной отсечки по температуре
-            self._update_cutoff_states()
-
-            # 1. Control Bypass Valve
-            if self.bypass_valve:
-                valve_domain = self.bypass_valve.split(".")[0]
-                current_valve = self.hass.states.get(self.bypass_valve)
-                
-                # Determine target bypass:
-                # 1. Mode GAS or GAS_PUMP (active gas heating): ALWAYS close bypass (OFF) to prevent gas heat from bleeding into electric boiler!
-                if "GAS" in mode:
-                    target_bypass = "OFF"
-                    bypass_source = "Gas Heating Mode (Isolate Electric Boiler from Gas Heat)"
-                # 2. Mode ELEC or ELEC_PUMP always opens bypass (ON)
-                elif "ELEC" in mode:
-                    target_bypass = "ON"
-                    bypass_source = "Electric Heating Mode"
-                # 3. Override: if electric boiler is warm, keep bypass ON (connected)
-                elif getattr(self, "_warm_boiler_bypass_active", False):
-                    target_bypass = "ON"
-                    bypass_source = "Warm Electric Boiler Override"
-                # 4. If recommended_bypass is provided by DP sensor and is valid, use it directly
-                elif recommended_bypass and recommended_bypass.upper() in ("ON", "OFF"):
-                    target_bypass = recommended_bypass.upper()
-                    bypass_source = "DP solver recommendation"
-                # 5. Fallback logic based on electric boiler temperature for IDLE
-                else:
-                    t_elec_curr = self._get_elec_temp()
-                    t_min_cfg = float(self.entry.options.get(CONF_THERMOSTAT_SET_TEMP, self.config.get(CONF_THERMOSTAT_SET_TEMP, DEFAULT_THERMOSTAT_SET_TEMP))) if hasattr(self, "entry") else 40.0
-                    target_bypass = "ON" if (t_elec_curr is not None and t_elec_curr >= (t_min_cfg - 5.0)) else "OFF"
-                    bypass_source = "Local Fallback Logic"
-
-                if target_bypass in ("ON", "OFF"):
-                    target_service = SERVICE_TURN_ON if target_bypass == "ON" else SERVICE_TURN_OFF
-                    target_state = STATE_ON if target_bypass == "ON" else STATE_OFF
-                    await self._async_control_actuator(
-                        self.bypass_valve,
-                        valve_domain,
-                        target_service,
-                        target_state,
-                        f"EMS Boiler Controller (Bypass, source: {bypass_source}, mode: {mode})"
-                    )
-
-            # 2. Control Electric Heater
-            target_heater_state = STATE_OFF
-            if self.elec_heater:
-                target_heater_service = SERVICE_TURN_ON if ("ELEC" in mode and not self._elec_cutoff_active) else SERVICE_TURN_OFF
-                target_heater_state = STATE_ON if ("ELEC" in mode and not self._elec_cutoff_active) else STATE_OFF
-                await self._async_control_actuator(
-                    self.elec_heater,
-                    SWITCH_DOMAIN,
-                    target_heater_service,
-                    target_heater_state,
-                    "EMS Boiler Controller (Electric Heater)"
-                )
-                self._turned_on_by_ems[self.elec_heater] = (target_heater_state == STATE_ON)
-
-            # 3. Control Circulation Pump (Strict enforcement)
-            if self.pump:
-                prev_pump_mode = getattr(self, "_last_pump_mode", None)
-                self._last_pump_mode = mode
-
-                is_cwu_active = getattr(self, "_cwu_active", False)
-                should_run_pump = False
-
-                if mode == "ELEC_PUMP":
-                    t_elec = self._get_elec_temp()
-                    setpoint = float(self._t_max_elec) if self._t_max_elec is not None else 70.0
-                    
-                    if t_elec is None:
-                        _LOGGER.warning("EMS Boiler Controller: t_elec sensor unavailable during ELEC_PUMP. Pump kept OFF for safety.")
-                        self._elec_pump_pumping = False
-                    else:
-                        if not self._elec_pump_pumping:
-                            # 1. Электро бойлер греется до сетпоинт - 2.0, в это время насос выключен
-                            if t_elec >= (setpoint - 2.0):
-                                self._elec_pump_pumping = True
-                                _LOGGER.info(
-                                    "EMS Boiler Controller: ELEC_PUMP started pumping (t_elec=%.1f >= setpoint-2=%.1f)",
-                                    t_elec, setpoint - 2.0
+                            if self.hw_circulation_pump:
+                                await self._async_control_actuator(
+                                    self.hw_circulation_pump,
+                                    SWITCH_DOMAIN,
+                                    SERVICE_TURN_OFF,
+                                    STATE_OFF,
+                                    "EMS Boiler Controller (CWU Circulation Pump)"
+                                )
+                            if self.cwu_request_entity:
+                                req_domain = self.cwu_request_entity.split(".")[0]
+                                await self._async_control_actuator(
+                                    self.cwu_request_entity,
+                                    req_domain,
+                                    SERVICE_TURN_OFF,
+                                    STATE_OFF,
+                                    "EMS Boiler Controller (CWU Request Entity)"
+                                )
+                            if self.pump and not self._is_active_calibration() and not self._should_keep_pump_active_outside_cwu():
+                                await self._async_control_actuator(
+                                    self.pump,
+                                    SWITCH_DOMAIN,
+                                    SERVICE_TURN_OFF,
+                                    STATE_OFF,
+                                    "EMS Boiler Controller (Boiler Loading Pump)"
                                 )
                         else:
-                            # 2. Насос работает либо до достижения сетпоинта, либо до снижения сетпоинт - 10.0
-                            if t_elec >= setpoint:
-                                self._elec_pump_pumping = False
-                                _LOGGER.info(
-                                    "EMS Boiler Controller: ELEC_PUMP stopped pumping (target reached: t_elec=%.1f >= setpoint=%.1f)",
-                                    t_elec, setpoint
+                            # Keep running CWU recirculation pump and boiler loading pump (only if bypass is open and calibration is inactive)
+                            if self.hw_circulation_pump:
+                                await self._async_control_actuator(
+                                    self.hw_circulation_pump,
+                                    SWITCH_DOMAIN,
+                                    SERVICE_TURN_ON,
+                                    STATE_ON,
+                                    "EMS Boiler Controller (CWU Circulation Pump)"
                                 )
-                            elif t_elec <= (setpoint - 10.0):
-                                self._elec_pump_pumping = False
-                                _LOGGER.info(
-                                    "EMS Boiler Controller: ELEC_PUMP stopped pumping (cooled down: t_elec=%.1f <= setpoint-10=%.1f)",
-                                    t_elec, setpoint - 10.0
+                            if self.pump and not self._is_active_calibration() and self._is_bypass_open():
+                                await self._async_control_actuator(
+                                    self.pump,
+                                    SWITCH_DOMAIN,
+                                    SERVICE_TURN_ON,
+                                    STATE_ON,
+                                    "EMS Boiler Controller (Boiler Loading Pump)"
                                 )
-                    should_run_pump = self._elec_pump_pumping
-                elif "PUMP" in mode:
-                    self._elec_pump_pumping = False
-                    should_run_pump = True
-                else:
-                    self._elec_pump_pumping = False
-                    should_run_pump = False
-
-                if should_run_pump or is_cwu_active:
-                    # EMS requires pump -> turn ON
-                    await self._async_control_actuator(
-                        self.pump,
-                        SWITCH_DOMAIN,
-                        SERVICE_TURN_ON,
-                        STATE_ON,
-                        "EMS Boiler Controller (Circulation Pump)"
+                    else:
+                        # Currently INACTIVE -> check if we should activate new pulse
+                        if return_temp < threshold_on and max_boiler_temp >= threshold_on:
+                            self._cwu_active = True
+                            self._cwu_start_time = now
+                            _LOGGER.info(
+                                "EMS Boiler Controller: CWU request pulse started. Return temp (%.1f°C) < threshold (%.1f°C). "
+                                "Activating CWU recirculation pump and boiler loading pump for max 10 minutes.",
+                                return_temp, threshold_on
+                            )
+                            if self.hw_circulation_pump:
+                                await self._async_control_actuator(
+                                    self.hw_circulation_pump,
+                                    SWITCH_DOMAIN,
+                                    SERVICE_TURN_ON,
+                                    STATE_ON,
+                                    "EMS Boiler Controller (CWU Circulation Pump)"
+                                )
+                            if self.pump and not self._is_active_calibration() and self._is_bypass_open():
+                                await self._async_control_actuator(
+                                    self.pump,
+                                    SWITCH_DOMAIN,
+                                    SERVICE_TURN_ON,
+                                    STATE_ON,
+                                    "EMS Boiler Controller (Boiler Loading Pump)"
+                                )
+            else:
+                # Request entity turned OFF -> reset pulse completed flag
+                self._cwu_completed_for_request = False
+                if getattr(self, "_cwu_active", False):
+                    self._cwu_active = False
+                    self._cwu_start_time = None
+                    _LOGGER.info(
+                        "EMS Boiler Controller: CWU request turned OFF. Deactivating CWU recirculation pump and boiler loading pump."
                     )
-                    self._turned_on_by_ems[self.pump] = True
-                else:
-                    # Not in pump mode AND CWU is not active -> enforce OFF!
-                    await self._async_control_actuator(
-                        self.pump,
-                        SWITCH_DOMAIN,
-                        SERVICE_TURN_OFF,
-                        STATE_OFF,
-                        "EMS Boiler Controller (Circulation Pump)"
-                    )
-                    self._turned_on_by_ems[self.pump] = False
-
-            # 4. Control Gas Climate
-            if self.gas_climate:
-                target_hvac = "heat" if ("GAS" in mode and not self._gas_cutoff_active) else "off"
-                await self._async_control_actuator(
-                    self.gas_climate,
-                    CLIMATE_DOMAIN,
-                    "set_hvac_mode",
-                    target_hvac,
-                    "EMS Boiler Controller (Gas Climate)",
-                    service_data={ATTR_ENTITY_ID: self.gas_climate, "hvac_mode": target_hvac}
-                )
-                self._turned_on_by_ems[self.gas_climate] = (target_hvac == "heat")
-                
-                current_gas = self.hass.states.get(self.gas_climate)
-                if current_gas and current_gas.state == "heat":
-                    target_temp = None
-                    dp_state = self.hass.states.get("sensor.boiler_dp")
-                    if dp_state and self.current_mode.lower() == "auto":
-                        schedule = dp_state.attributes.get("schedule", [])
-                        if schedule:
-                            target_temp = schedule[0].get("temp_gas_end")
-                            
-                    if target_temp is None:
-                        target_temp = float(self.config.get("gas_boiler_max_temp", 50.0))
-                        storage = self.storage
-                        if storage and self.current_mode.lower() == "auto":
-                            target_temp = min(target_temp, float(getattr(storage, "boiler_auto_temp_limit", 60.0)))
-                    current_target_temp = current_gas.attributes.get("temperature") if current_gas else None
-                    if current_target_temp != target_temp:
-                        await self.hass.services.async_call(
-                            CLIMATE_DOMAIN,
-                            "set_temperature",
-                            {ATTR_ENTITY_ID: self.gas_climate, ATTR_TEMPERATURE: target_temp}
+                    if self.hw_circulation_pump:
+                        await self._async_control_actuator(
+                            self.hw_circulation_pump,
+                            SWITCH_DOMAIN,
+                            SERVICE_TURN_OFF,
+                            STATE_OFF,
+                            "EMS Boiler Controller (CWU Circulation Pump)"
                         )
-        except Exception as ex:
-            _LOGGER.error("Error applying DP mode %s: %s", mode, ex)
-        finally:
-            self._is_applying_dp_plan = False
+                    if self.pump and not self._is_active_calibration() and not self._should_keep_pump_active_outside_cwu():
+                        await self._async_control_actuator(
+                            self.pump,
+                            SWITCH_DOMAIN,
+                            SERVICE_TURN_OFF,
+                            STATE_OFF,
+                            "EMS Boiler Controller (Boiler Loading Pump)"
+                        )
+
+    async def _async_set_boiler_mode(self, mode: str, recommended_bypass: str, *, expected_mode: str = "auto"):
+        """Turn on/off actuators based on mode and recommended bypass."""
+        async with self._actuation_lock:
+            if self._is_active_calibration():
+                return
+            if expected_mode == "auto" and self.current_mode.lower() != "auto":
+                return
+            if expected_mode == "manual_idle":
+                if self.current_mode.lower() != "manual" or self._manual_heating_active:
+                    return
+                if self.bypass_valve and recommended_bypass and recommended_bypass.upper() in ("ON", "OFF"):
+                    self._is_applying_dp_plan = True
+                    try:
+                        target_bypass = recommended_bypass.upper()
+                        valve_domain = self.bypass_valve.split(".")[0]
+                        target_service = SERVICE_TURN_ON if target_bypass == "ON" else SERVICE_TURN_OFF
+                        target_state = STATE_ON if target_bypass == "ON" else STATE_OFF
+                        await self._async_control_actuator(
+                            self.bypass_valve,
+                            valve_domain,
+                            target_service,
+                            target_state,
+                            f"EMS Boiler Controller (Manual Idle Bypass, target: {target_bypass})"
+                        )
+                    except Exception as ex:
+                        _LOGGER.error("Error controlling bypass valve in manual_idle: %s", ex)
+                    finally:
+                        self._is_applying_dp_plan = False
+                return
+
+            self._is_applying_dp_plan = True
+            try:
+                # Обновляем флаги программной отсечки по температуре
+                self._update_cutoff_states()
+                self._last_pump_mode = mode
+
+                # 1. Control Bypass Valve
+                target_bypass = None
+                if self.bypass_valve:
+                    try:
+                        valve_domain = self.bypass_valve.split(".")[0]
+
+                        # Determine target bypass:
+                        # 1. Mode GAS or GAS_PUMP (active gas heating): ALWAYS close bypass (OFF) to prevent gas heat from bleeding into electric boiler!
+                        if "GAS" in mode:
+                            target_bypass = "OFF"
+                            bypass_source = "Gas Heating Mode (Isolate Electric Boiler from Gas Heat)"
+                        # 2. Mode ELEC or ELEC_PUMP always opens bypass (ON)
+                        elif "ELEC" in mode:
+                            target_bypass = "ON"
+                            bypass_source = "Electric Heating Mode"
+                        # 3. Override: if electric boiler is warm, keep bypass ON (connected)
+                        elif getattr(self, "_warm_boiler_bypass_active", False):
+                            target_bypass = "ON"
+                            bypass_source = "Warm Electric Boiler Override"
+                        # 4. If recommended_bypass is provided by DP sensor and is valid, use it directly
+                        elif recommended_bypass and recommended_bypass.upper() in ("ON", "OFF"):
+                            target_bypass = recommended_bypass.upper()
+                            bypass_source = "DP solver recommendation"
+                        # 5. Fallback logic based on electric boiler temperature for IDLE
+                        else:
+                            t_elec_curr = self._get_elec_temp()
+                            t_min_cfg = float(self.entry.options.get(CONF_THERMOSTAT_SET_TEMP, self.config.get(CONF_THERMOSTAT_SET_TEMP, DEFAULT_THERMOSTAT_SET_TEMP))) if hasattr(self, "entry") else 40.0
+                            target_bypass = "ON" if (t_elec_curr is not None and t_elec_curr >= (t_min_cfg - 5.0)) else "OFF"
+                            bypass_source = "Local Fallback Logic"
+
+                        if target_bypass in ("ON", "OFF"):
+                            target_service = SERVICE_TURN_ON if target_bypass == "ON" else SERVICE_TURN_OFF
+                            target_state = STATE_ON if target_bypass == "ON" else STATE_OFF
+                            await self._async_control_actuator(
+                                self.bypass_valve,
+                                valve_domain,
+                                target_service,
+                                target_state,
+                                f"EMS Boiler Controller (Bypass, source: {bypass_source}, mode: {mode})"
+                            )
+                    except Exception as ex:
+                        _LOGGER.error("Error controlling bypass valve in mode %s: %s", mode, ex)
+
+                # 2. Control Electric Heater
+                target_heater_state = STATE_OFF
+                if self.elec_heater:
+                    try:
+                        target_heater_service = SERVICE_TURN_ON if ("ELEC" in mode and not self._elec_cutoff_active) else SERVICE_TURN_OFF
+                        target_heater_state = STATE_ON if ("ELEC" in mode and not self._elec_cutoff_active) else STATE_OFF
+                        await self._async_control_actuator(
+                            self.elec_heater,
+                            SWITCH_DOMAIN,
+                            target_heater_service,
+                            target_heater_state,
+                            "EMS Boiler Controller (Electric Heater)"
+                        )
+                        self._turned_on_by_ems[self.elec_heater] = (target_heater_state == STATE_ON)
+                    except Exception as ex:
+                        _LOGGER.error("Error controlling electric heater in mode %s: %s", mode, ex)
+                        if target_heater_state == STATE_OFF:
+                            self._turned_on_by_ems[self.elec_heater] = False
+
+                # 3. Control Circulation Pump (Strict enforcement)
+                if self.pump:
+                    should_run_pump = False
+                    cwu_pump_allowed = False
+                    try:
+                        is_cwu_active = getattr(self, "_cwu_active", False)
+                        cwu_pump_allowed = is_cwu_active and (
+                            True if not self.bypass_valve else (target_bypass == "ON" or (target_bypass is None and self._is_bypass_open()))
+                        )
+
+                        if mode == "ELEC_PUMP":
+                            t_elec = self._get_elec_temp()
+                            setpoint = float(self._t_max_elec) if self._t_max_elec is not None else 70.0
+
+                            if t_elec is None:
+                                _LOGGER.warning("EMS Boiler Controller: t_elec sensor unavailable during ELEC_PUMP. Pump kept OFF for safety.")
+                                self._elec_pump_pumping = False
+                            else:
+                                if not self._elec_pump_pumping:
+                                    # 1. Электро бойлер греется до сетпоинт - 2.0, в это время насос выключен
+                                    if t_elec >= (setpoint - 2.0):
+                                        self._elec_pump_pumping = True
+                                        _LOGGER.info(
+                                            "EMS Boiler Controller: ELEC_PUMP started pumping (t_elec=%.1f >= setpoint-2=%.1f)",
+                                            t_elec, setpoint - 2.0
+                                        )
+                                else:
+                                    # 2. Насос работает до снижения температуры ниже setpoint - 10.0
+                                    if t_elec <= (setpoint - 10.0):
+                                        self._elec_pump_pumping = False
+                                        _LOGGER.info(
+                                            "EMS Boiler Controller: ELEC_PUMP stopped pumping (cooled down: t_elec=%.1f <= setpoint-10=%.1f)",
+                                            t_elec, setpoint - 10.0
+                                        )
+                            should_run_pump = self._elec_pump_pumping
+                        elif "PUMP" in mode:
+                            self._elec_pump_pumping = False
+                            should_run_pump = True
+                        else:
+                            self._elec_pump_pumping = False
+                            should_run_pump = False
+
+                        if should_run_pump or cwu_pump_allowed:
+                            # EMS requires pump -> turn ON
+                            await self._async_control_actuator(
+                                self.pump,
+                                SWITCH_DOMAIN,
+                                SERVICE_TURN_ON,
+                                STATE_ON,
+                                "EMS Boiler Controller (Circulation Pump)"
+                            )
+                            self._turned_on_by_ems[self.pump] = True
+                        else:
+                            # Not in pump mode AND CWU is not active -> enforce OFF!
+                            await self._async_control_actuator(
+                                self.pump,
+                                SWITCH_DOMAIN,
+                                SERVICE_TURN_OFF,
+                                STATE_OFF,
+                                "EMS Boiler Controller (Circulation Pump)"
+                            )
+                            self._turned_on_by_ems[self.pump] = False
+                    except Exception as ex:
+                        _LOGGER.error("Error controlling circulation pump in mode %s: %s", mode, ex)
+                        if not (should_run_pump or cwu_pump_allowed):
+                            self._turned_on_by_ems[self.pump] = False
+
+                # 4. Control Gas Climate
+                if self.gas_climate:
+                    target_hvac = "heat" if ("GAS" in mode and not self._gas_cutoff_active) else "off"
+                    try:
+                        await self._async_control_actuator(
+                            self.gas_climate,
+                            CLIMATE_DOMAIN,
+                            "set_hvac_mode",
+                            target_hvac,
+                            "EMS Boiler Controller (Gas Climate)",
+                            service_data={ATTR_ENTITY_ID: self.gas_climate, "hvac_mode": target_hvac}
+                        )
+                        self._turned_on_by_ems[self.gas_climate] = (target_hvac == "heat")
+
+                        if target_hvac == "heat":
+                            current_gas = self.hass.states.get(self.gas_climate)
+                            target_temp = None
+                            dp_state = self.hass.states.get("sensor.boiler_dp")
+                            if dp_state and self.current_mode.lower() == "auto":
+                                schedule = dp_state.attributes.get("schedule", [])
+                                if schedule:
+                                    target_temp = schedule[0].get("temp_gas_end")
+
+                            if target_temp is None:
+                                target_temp = float(self.config.get("gas_boiler_max_temp", 50.0))
+                                storage = self.storage
+                                if storage and self.current_mode.lower() == "auto":
+                                    target_temp = min(target_temp, float(getattr(storage, "boiler_auto_temp_limit", 60.0)))
+                            current_target_temp = current_gas.attributes.get("temperature") if current_gas else None
+                            if current_target_temp != target_temp:
+                                await self.hass.services.async_call(
+                                    CLIMATE_DOMAIN,
+                                    "set_temperature",
+                                    {ATTR_ENTITY_ID: self.gas_climate, ATTR_TEMPERATURE: target_temp}
+                                )
+                    except Exception as ex:
+                        _LOGGER.error("Error controlling gas climate in mode %s: %s", mode, ex)
+                        if target_hvac == "off":
+                            self._turned_on_by_ems[self.gas_climate] = False
+            finally:
+                self._is_applying_dp_plan = False
 
     async def _async_solar_deficit_monitor(self, _now=None):
         """Мониторинг 5-минутного скользящего дефицита солнечной генерации."""
+        if not self._resolve_startup_mode_if_ready():
+            return
+        if self._is_active_calibration():
+            return
         if self.current_mode.lower() != "auto":
             return
 
@@ -2838,14 +3125,9 @@ class BoilerController:
                     await self._async_apply_current_dp_plan()
                 return
 
-        try:
-            # Получаем текущие значения в Вт
-            raw_pv = float(pv_state.state)
-            curr_pv = raw_pv * 1000.0 if raw_pv < 50.0 else raw_pv
-
-            raw_load = float(load_state.state)
-            curr_load = raw_load * 1000.0 if raw_load < 50.0 else raw_load
-        except (ValueError, TypeError):
+        curr_pv = self._state_power_to_watts(pv_state)
+        curr_load = self._state_power_to_watts(load_state)
+        if curr_pv is None or curr_load is None:
             return
 
         # Инициализация EMA при первом запуске (Cold Start)
@@ -2895,46 +3177,63 @@ class BoilerController:
 
     async def async_reset_calibration(self, reset_type: str = "all") -> None:
         """Abort any active calibration task, turn off all equipment unconditionally, and reset coefficients."""
-        if self._calibration_task and not self._calibration_task.done():
+        old_task = self._calibration_task
+        self._calibration_task = None
+        if old_task and not old_task.done():
             _LOGGER.info("EMS Reset Calibration: canceling active calibration background task.")
-            self._calibration_task.cancel()
-            self._calibration_task = None
+            old_task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.gather(old_task, return_exceptions=True), timeout=3.0)
+            except asyncio.TimeoutError:
+                _LOGGER.warning("EMS Reset Calibration: timeout waiting for calibration task cancellation")
+            except Exception as err:
+                _LOGGER.warning("EMS Reset Calibration: error waiting for calibration task cancellation: %s", err)
 
         if self.calibration_sensor:
-            phase = self.calibration_sensor.native_value
-            if phase and phase != "idle":
-                _LOGGER.info("EMS Reset Calibration: aborting active phase '%s'.", phase)
-                try:
-                    await self._actuate_heating(phase, turn_on=False)
-                except Exception as ex:
-                    _LOGGER.error("EMS Reset Calibration: failed to turn off heating: %s", ex)
+            async with self._actuation_lock:
+                phase = self.calibration_sensor.native_value
+                if phase and phase != "idle":
+                    _LOGGER.info("EMS Reset Calibration: aborting active phase '%s'.", phase)
+                    try:
+                        await self._actuate_heating_unlocked(phase, turn_on=False)
+                    except Exception as ex:
+                        _LOGGER.error("EMS Reset Calibration: failed to turn off heating: %s", ex)
 
-            # Unconditional safety shutdowns for ТЭН, pump and gas boiler climate
-            _LOGGER.info("EMS Reset Calibration: executing safety shutdowns of heaters and pump.")
-            try:
+                # Unconditional safety shutdowns for ТЭН, pump and gas boiler climate (isolated per actuator)
+                _LOGGER.info("EMS Reset Calibration: executing safety shutdowns of heaters and pump.")
                 if self.elec_heater:
-                    await self.hass.services.async_call(
-                        SWITCH_DOMAIN,
-                        SERVICE_TURN_OFF,
-                        {ATTR_ENTITY_ID: self.elec_heater}
-                    )
-                    self._turned_on_by_ems[self.elec_heater] = False
+                    try:
+                        await self.hass.services.async_call(
+                            SWITCH_DOMAIN,
+                            SERVICE_TURN_OFF,
+                            {ATTR_ENTITY_ID: self.elec_heater}
+                        )
+                    except Exception as ex:
+                        _LOGGER.error("EMS Reset Calibration: failed to turn off electric heater: %s", ex)
+                    finally:
+                        self._turned_on_by_ems[self.elec_heater] = False
                 if self.pump:
-                    await self.hass.services.async_call(
-                        SWITCH_DOMAIN,
-                        SERVICE_TURN_OFF,
-                        {ATTR_ENTITY_ID: self.pump}
-                    )
-                    self._turned_on_by_ems[self.pump] = False
+                    try:
+                        await self.hass.services.async_call(
+                            SWITCH_DOMAIN,
+                            SERVICE_TURN_OFF,
+                            {ATTR_ENTITY_ID: self.pump}
+                        )
+                    except Exception as ex:
+                        _LOGGER.error("EMS Reset Calibration: failed to turn off pump: %s", ex)
+                    finally:
+                        self._turned_on_by_ems[self.pump] = False
                 if self.gas_climate:
-                    await self.hass.services.async_call(
-                        CLIMATE_DOMAIN,
-                        "set_hvac_mode",
-                        {ATTR_ENTITY_ID: self.gas_climate, "hvac_mode": "off"}
-                    )
-                    self._turned_on_by_ems[self.gas_climate] = False
-            except Exception as ex:
-                _LOGGER.error("EMS Reset Calibration: safety shutdowns failed: %s", ex)
+                    try:
+                        await self.hass.services.async_call(
+                            CLIMATE_DOMAIN,
+                            "set_hvac_mode",
+                            {ATTR_ENTITY_ID: self.gas_climate, "hvac_mode": "off"}
+                        )
+                    except Exception as ex:
+                        _LOGGER.error("EMS Reset Calibration: failed to turn off gas climate: %s", ex)
+                    finally:
+                        self._turned_on_by_ems[self.gas_climate] = False
 
             await self.calibration_sensor.async_reset_calibration(reset_type)
 

@@ -438,7 +438,9 @@ def run_boiler_dp(
         is_curtailed = bool(mode_config and getattr(mode_config, "curtail_pv", False))
         solar_cost_kwh = 0.0 if (sell_price <= 0.0 or is_curtailed) else max(0.0, sell_price)
 
-        if mode_name == "buy":
+        if idx in allocated_free_slots:
+            eff_tariff = 0.0
+        elif mode_name == "buy":
             eff_tariff = buy_price
         elif is_curtailed and adjusted_soc >= (getattr(mode_config, "calibration_limit_soc", 90.0) or 90.0):
             # Battery is full enough and PV is physically curtailed — use curtailed PV for 0.0

@@ -221,7 +221,7 @@ async def async_get_monthly_counter_stats(
             now,
             {sensor_id},
             "hour",
-            None,
+            {"energy": "kWh"},
             {"sum", "state"},
         )
     except Exception as err:

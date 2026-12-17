@@ -24,6 +24,7 @@ from homeassistant.helpers.event import (
     async_call_later,
     async_track_state_change_event,
     async_track_time_change,
+    async_track_time_interval,
 )
 from homeassistant.util import dt as dt_util
 
@@ -164,6 +165,93 @@ def normalize_to_utc(dt_val) -> datetime | None:
         if parsed:
             return dt_util.as_utc(parsed)
     return None
+
+
+MAX_COUNTER_STEP_KWH = 30.0
+
+
+def _resolve_restored_local_date(last_state, now: datetime) -> str | None:
+    """Return local YYYY-MM-DD date from restored attributes or last_updated timestamp."""
+    attrs = getattr(last_state, "attributes", None) or {}
+    last_date = attrs.get("last_date")
+    if isinstance(last_date, str) and len(last_date) == 10 and last_date[4] == "-" and last_date[7] == "-":
+        return last_date
+    last_updated = getattr(last_state, "last_updated", None)
+    if isinstance(last_updated, datetime):
+        return dt_util.as_local(last_updated).strftime("%Y-%m-%d")
+    last_day = attrs.get("last_day")
+    if last_day is not None:
+        try:
+            if int(last_day) != now.day:
+                return "__stale_day__"
+            return now.strftime("%Y-%m-%d")
+        except (ValueError, TypeError):
+            pass
+    return None
+
+
+def _resolve_restored_reset_date(last_state, now: datetime) -> str:
+    """Resolve YYYY-MM-DD reset date from last_reset_day attribute with legacy int fallback."""
+    today_str = now.strftime("%Y-%m-%d")
+    if not last_state:
+        return today_str
+    attrs = getattr(last_state, "attributes", None) or {}
+    saved_reset = attrs.get("last_reset_day")
+    if isinstance(saved_reset, str) and len(saved_reset) == 10 and saved_reset[4] == "-" and saved_reset[7] == "-":
+        return saved_reset
+    last_updated = getattr(last_state, "last_updated", None)
+    if isinstance(last_updated, datetime):
+        return dt_util.as_local(last_updated).strftime("%Y-%m-%d")
+    if saved_reset is not None:
+        try:
+            if int(saved_reset) == now.day:
+                return today_str
+            return "__stale_day__"
+        except (ValueError, TypeError):
+            pass
+    return today_str
+
+
+def _compute_safe_counter_delta(
+    hass: HomeAssistant | None,
+    entity_id: str,
+    new_value: float,
+    last_value: float | None,
+    max_step_kwh: float = MAX_COUNTER_STEP_KWH,
+) -> tuple[float | None, float | None, bool]:
+    """Validate cumulative counter update, guarding against 0-drops and Modbus spikes.
+
+    Returns (delta_to_add, updated_baseline, should_write_state).
+    """
+    if math.isnan(new_value) or math.isinf(new_value) or new_value < 0.0:
+        return None, last_value, False
+    if last_value is None:
+        return None, new_value, True
+
+    delta = new_value - last_value
+    if delta < 0:
+        if new_value <= 0.0 and last_value > 1.0:
+            if hass is not None:
+                ems_log(
+                    hass,
+                    _LOGGER,
+                    logging.WARNING,
+                    f"Ignoring anomalous drop to {new_value} from {last_value} for {entity_id}",
+                )
+            return None, last_value, False
+        return None, new_value, True
+
+    if delta > max_step_kwh:
+        if hass is not None:
+            ems_log(
+                hass,
+                _LOGGER,
+                logging.WARNING,
+                f"Ignoring anomalous jump delta={delta:.3f} kWh ({last_value} -> {new_value}) for {entity_id}",
+            )
+        return None, new_value, True
+
+    return delta, new_value, True
 
 def parse_solcast_forecast(hass: HomeAssistant, state_obj, target_date: date) -> tuple[list[float], bool]:
     """Parse Solcast detailedForecast, detailedHourly, and forecasts attributes to compute baseline hourly kWh."""
@@ -933,11 +1021,13 @@ class EmsLoadConsumptionSensor(RestoreSensor, SensorEntity):
         self._attr_unique_id = f"{entry_id}_load_consumption"
 
         # Internal state tracking
+        now = dt_util.now()
         self._state: float = 0.0
         self._today_consumption: list[float] = [0.0] * 24
         self._last_total_value: float | None = None
-        self._last_hour: int = dt_util.now().hour
-        self._last_day: int = dt_util.now().day
+        self._last_hour: int = now.hour
+        self._last_day: int = now.day
+        self._last_date: str = now.strftime("%Y-%m-%d")
 
         self._boiler_today_consumption: list[float] = [0.0] * 24
         self._boiler_last_total_value: float | None = None
@@ -1011,6 +1101,7 @@ class EmsLoadConsumptionSensor(RestoreSensor, SensorEntity):
             "last_total_value": self._last_total_value,
             "last_hour": self._last_hour,
             "last_day": self._last_day,
+            "last_date": self._last_date,
         }
 
         for idx, key in enumerate(day_keys):
@@ -1034,37 +1125,52 @@ class EmsLoadConsumptionSensor(RestoreSensor, SensorEntity):
         if DOMAIN in self.hass.data and self._entry_id in self.hass.data[DOMAIN]:
             self.hass.data[DOMAIN][self._entry_id]["load_sensor"] = self
 
+        now = dt_util.now()
+        today_str = now.strftime("%Y-%m-%d")
         last_state = await self.async_get_last_state()
         if last_state:
-            try:
-                self._state = float(last_state.state)
-            except (ValueError, TypeError):
+            saved_date = _resolve_restored_local_date(last_state, now)
+            if saved_date is not None and saved_date != today_str:
                 self._state = 0.0
-
-            # Restore today's hourly values
-            today_attr = last_state.attributes.get("today")
-            if isinstance(today_attr, list) and len(today_attr) == 24:
-                self._today_consumption = [float(x) for x in today_attr]
-            else:
                 self._today_consumption = [0.0] * 24
+                self._last_total_value = None
+                self._last_hour = now.hour
+                self._last_day = now.day
+                self._last_date = today_str
+                self._boiler_today_consumption = [0.0] * 24
+                self._boiler_last_total_value = None
+            else:
+                try:
+                    self._state = float(last_state.state)
+                except (ValueError, TypeError):
+                    self._state = 0.0
 
-            # Restore tracker helpers
-            self._last_total_value = last_state.attributes.get("last_total_value")
-            self._last_hour = last_state.attributes.get("last_hour", dt_util.now().hour)
-            self._last_day = last_state.attributes.get("last_day", dt_util.now().day)
-            
-            if self._boiler_sensor_id:
-                boiler_today_attr = last_state.attributes.get("boiler_today")
-                if isinstance(boiler_today_attr, list) and len(boiler_today_attr) == 24:
-                    self._boiler_today_consumption = [float(x) for x in boiler_today_attr]
+                # Restore today's hourly values
+                today_attr = last_state.attributes.get("today")
+                if isinstance(today_attr, list) and len(today_attr) == 24:
+                    self._today_consumption = [float(x) for x in today_attr]
                 else:
-                    self._boiler_today_consumption = [0.0] * 24
-                self._boiler_last_total_value = last_state.attributes.get("boiler_last_total_value")
+                    self._today_consumption = [0.0] * 24
+
+                # Restore tracker helpers
+                self._last_total_value = last_state.attributes.get("last_total_value")
+                self._last_hour = last_state.attributes.get("last_hour", now.hour)
+                self._last_day = last_state.attributes.get("last_day", now.day)
+                self._last_date = today_str
+
+                if self._boiler_sensor_id:
+                    boiler_today_attr = last_state.attributes.get("boiler_today")
+                    if isinstance(boiler_today_attr, list) and len(boiler_today_attr) == 24:
+                        self._boiler_today_consumption = [float(x) for x in boiler_today_attr]
+                    else:
+                        self._boiler_today_consumption = [0.0] * 24
+                    self._boiler_last_total_value = last_state.attributes.get("boiler_last_total_value")
         else:
             self._state = 0.0
             self._today_consumption = [0.0] * 24
-            self._last_hour = dt_util.now().hour
-            self._last_day = dt_util.now().day
+            self._last_hour = now.hour
+            self._last_day = now.day
+            self._last_date = today_str
             self._boiler_today_consumption = [0.0] * 24
             self._boiler_last_total_value = None
 
@@ -1154,13 +1260,15 @@ class EmsLoadConsumptionSensor(RestoreSensor, SensorEntity):
     async def _async_hourly_trigger(self, datetime_now) -> None:
         """Handle transitioning to a new hour and resetting daily parameters at midnight."""
         now = dt_util.now()
+        now_date = now.strftime("%Y-%m-%d")
 
         # Midnight reset check
-        if now.day != self._last_day:
+        if now_date != self._last_date or now.day != self._last_day:
             ems_log(self.hass, _LOGGER, logging.INFO, "EMS load consumption midnight reset triggered")
             self._today_consumption = [0.0] * 24
             self._boiler_today_consumption = [0.0] * 24
             self._last_day = now.day
+            self._last_date = now_date
             self._state = 0.0
             # Update averages at the start of a new day
             await self.async_update_averages()
@@ -1204,47 +1312,44 @@ class EmsLoadConsumptionSensor(RestoreSensor, SensorEntity):
         )
 
         now = dt_util.now()
+        now_date = now.strftime("%Y-%m-%d")
 
         # Double check midnight transition in case cron lagged
-        if now.day != self._last_day:
+        if now_date != self._last_date or now.day != self._last_day:
             self._today_consumption = [0.0] * 24
             self._boiler_today_consumption = [0.0] * 24
+            self._state = 0.0
             self._last_day = now.day
+            self._last_date = now_date
             self._last_hour = now.hour
             await self.async_update_averages()
 
         is_boiler = (entity_id == self._boiler_sensor_id)
         last_val = self._boiler_last_total_value if is_boiler else self._last_total_value
 
-        if last_val is None:
-            # First sensor update since boot - initialize base value
+        delta, updated_baseline, should_write = _compute_safe_counter_delta(
+            self.hass, entity_id, new_value, last_val
+        )
+        if delta is None:
             if is_boiler:
-                self._boiler_last_total_value = new_value
+                self._boiler_last_total_value = updated_baseline
             else:
-                self._last_total_value = new_value
-            self._last_hour = now.hour
-            self.async_write_ha_state()
-            return
-
-        delta = new_value - last_val
-        if delta < 0:
-            # Handle source sensor resets
-            if is_boiler:
-                self._boiler_last_total_value = new_value
-            else:
-                self._last_total_value = new_value
-            self.async_write_ha_state()
+                self._last_total_value = updated_baseline
+            if should_write:
+                if last_val is None:
+                    self._last_hour = now.hour
+                self.async_write_ha_state()
             return
 
         current_hour = now.hour
-        
+
         if is_boiler:
             self._boiler_today_consumption[current_hour] = round(self._boiler_today_consumption[current_hour] + delta, 4)
-            self._boiler_last_total_value = new_value
+            self._boiler_last_total_value = updated_baseline
         else:
             self._today_consumption[current_hour] = round(self._today_consumption[current_hour] + delta, 4)
-            self._last_total_value = new_value
-            
+            self._last_total_value = updated_baseline
+
             # Update the main state (cumulative consumption for today)
             self._state = round(sum(self._today_consumption), 4)
 
@@ -1281,6 +1386,7 @@ class EmsPvForecastTodaySensor(RestoreSensor, SensorEntity):
         self.entity_id = "sensor.pv_forecast_today"
 
         # Internal state
+        now = dt_util.now()
         self._state: float = 0.0
         self._baselines: list[float] = [0.0] * 24
         self._forecasts: list[float] = [0.0] * 24
@@ -1289,7 +1395,8 @@ class EmsPvForecastTodaySensor(RestoreSensor, SensorEntity):
         self._is_fallback: bool = False
         self._curtail_occurred_today: bool = False
         self._snow_occurred_today: bool = False
-        self._last_day: int = dt_util.now().day
+        self._last_day: int = now.day
+        self._last_date: str = now.strftime("%Y-%m-%d")
         self._actual_today_hourly: list[float] = [0.0] * 24
         self._last_actual_total: float | None = None
         self._factor_threshold: float = 0.5
@@ -1336,6 +1443,7 @@ class EmsPvForecastTodaySensor(RestoreSensor, SensorEntity):
             "battery_soc_sensor": self._bat_soc_entity_id,
             "actual_today_hourly": self._actual_today_hourly,
             "last_actual_total": self._last_actual_total,
+            "last_date": self._last_date,
             "factor_threshold": self._factor_threshold,
             "factor_type": self._factor_type,
         }
@@ -1344,6 +1452,8 @@ class EmsPvForecastTodaySensor(RestoreSensor, SensorEntity):
         """Handle entity registry addition and restore historical states."""
         await super().async_added_to_hass()
 
+        now = dt_util.now()
+        today_str = now.strftime("%Y-%m-%d")
         last_state = await self.async_get_last_state()
         if last_state:
             try:
@@ -1370,6 +1480,7 @@ class EmsPvForecastTodaySensor(RestoreSensor, SensorEntity):
                         pass
 
             self._curtail_occurred_today = bool(last_state.attributes.get("curtail_occurred_today", False))
+            self._snow_occurred_today = bool(last_state.attributes.get("snow_occurred_today", False))
 
             actual_hourly_attr = last_state.attributes.get("actual_today_hourly")
             if isinstance(actual_hourly_attr, list) and len(actual_hourly_attr) == 24:
@@ -1378,15 +1489,27 @@ class EmsPvForecastTodaySensor(RestoreSensor, SensorEntity):
                 self._actual_today_hourly = [0.0] * 24
 
             self._last_actual_total = last_state.attributes.get("last_actual_total")
+            saved_date = _resolve_restored_local_date(last_state, now)
+            if saved_date is not None and saved_date != today_str:
+                self._last_date = saved_date
+                self._last_day = -1
+                self._state = 0.0
+            else:
+                self._last_date = today_str
+                self._last_day = now.day
         else:
             self._state = 0.0
             self._factor = 1.0
             self._factor_history = []
             self._curtail_occurred_today = False
+            self._snow_occurred_today = False
             self._actual_today_hourly = [0.0] * 24
             self._last_actual_total = None
+            self._last_date = today_str
+            self._last_day = now.day
 
-        self._last_day = dt_util.now().day
+        # Apply midnight transition immediately on cross-day restart even if forecast source is not ready yet
+        self._handle_midnight_transition(now)
 
         # Update initial forecast
         self._update_forecast()
@@ -1455,7 +1578,8 @@ class EmsPvForecastTodaySensor(RestoreSensor, SensorEntity):
 
     def _handle_midnight_transition(self, now) -> None:
         """Handle transitioning internal trackers at midnight."""
-        if now.day != self._last_day:
+        now_date = now.strftime("%Y-%m-%d")
+        if now_date != self._last_date or now.day != self._last_day:
             if self._factor is not None and not self._snow_occurred_today:
                 self._factor_history.append(self._factor)
                 self._factor_history = self._factor_history[-7:]
@@ -1464,6 +1588,7 @@ class EmsPvForecastTodaySensor(RestoreSensor, SensorEntity):
             self._actual_today_hourly = [0.0] * 24
             self._last_actual_total = None
             self._last_day = now.day
+            self._last_date = now_date
 
     def _update_forecast(self) -> None:
         """Calculate probabilistic baseline and apply Layer 2 corrective factor with curtailment check."""
@@ -1584,23 +1709,18 @@ class EmsPvForecastTodaySensor(RestoreSensor, SensorEntity):
                 try:
                     new_value = float(new_state.state)
                     current_hour = now.hour
-
-                    if self._last_actual_total is None:
-                        # First update - initialize baseline without delta
-                        self._last_actual_total = new_value
-                    else:
-                        delta = new_value - self._last_actual_total
-                        if delta < 0:
-                            # Handle reset (e.g. at midnight or sensor reload)
-                            self._last_actual_total = new_value
-                        elif delta <= 15.0:  # Ignore anomalous jumps
-                            self._actual_today_hourly[current_hour] = round(
-                                self._actual_today_hourly[current_hour] + delta, 4
-                            )
-                            self._last_actual_total = new_value
-                        else:
-                            # Spike detected, sync baseline without adding delta
-                            self._last_actual_total = new_value
+                    delta, updated_baseline, _ = _compute_safe_counter_delta(
+                        self.hass,
+                        entity_id,
+                        new_value,
+                        self._last_actual_total,
+                        max_step_kwh=15.0,
+                    )
+                    self._last_actual_total = updated_baseline
+                    if delta is not None:
+                        self._actual_today_hourly[current_hour] = round(
+                            self._actual_today_hourly[current_hour] + delta, 4
+                        )
                 except (ValueError, TypeError):
                     pass
 
@@ -2495,6 +2615,8 @@ class EmsDpSensor(SensorEntity):
             self._boiler_average_profile_today = [0.0] * 24
             self._boiler_average_budget_tomorrow = 0.0
             self._boiler_average_profile_tomorrow = [0.0] * 24
+            raw_today = list(consumption_today)
+            raw_tomorrow = list(consumption_tomorrow)
             if load_state:
                 now = dt_util.now()
                 today_weekday = now.weekday()
@@ -4656,10 +4778,12 @@ class EmsTodayProfitSensor(RestoreSensor, SensorEntity):
         self._today_export_price: float = 0.0
         self._today_house_consumption_cost: float = 0.0
 
+        now = dt_util.now()
         self._last_load_value: float | None = None
         self._last_import_value: float | None = None
         self._last_export_value: float | None = None
-        self._last_day: int = dt_util.now().day
+        self._last_day: int = now.day
+        self._last_date: str = now.strftime("%Y-%m-%d")
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -4697,41 +4821,46 @@ class EmsTodayProfitSensor(RestoreSensor, SensorEntity):
             "last_import_value": self._last_import_value,
             "last_export_value": self._last_export_value,
             "last_day": self._last_day,
+            "last_date": self._last_date,
         }
 
     async def async_added_to_hass(self) -> None:
         """Handle entity registry addition and restore historical states."""
         await super().async_added_to_hass()
 
+        now = dt_util.now()
+        today_str = now.strftime("%Y-%m-%d")
         last_state = await self.async_get_last_state()
         if last_state:
-            try:
-                self._state = float(last_state.state)
-            except (ValueError, TypeError):
-                self._state = 0.0
+            saved_date = _resolve_restored_local_date(last_state, now)
+            if saved_date is not None and saved_date != today_str:
+                self._reset_today(now.day, today_str)
+                self._last_load_value = None
+                self._last_import_value = None
+                self._last_export_value = None
+            else:
+                try:
+                    self._state = float(last_state.state)
+                except (ValueError, TypeError):
+                    self._state = 0.0
 
-            # Restore attributes
-            self._today_import_kwh = float(last_state.attributes.get("today_import_kwh", 0.0))
-            self._today_import_price = float(last_state.attributes.get("today_import_price", 0.0))
-            self._today_export_kwh = float(last_state.attributes.get("today_export_kwh", 0.0))
-            self._today_export_price = float(last_state.attributes.get("today_export_price", 0.0))
-            self._today_house_consumption_cost = float(last_state.attributes.get("today_house_consumption_cost", 0.0))
+                # Restore attributes
+                self._today_import_kwh = float(last_state.attributes.get("today_import_kwh", 0.0))
+                self._today_import_price = float(last_state.attributes.get("today_import_price", 0.0))
+                self._today_export_kwh = float(last_state.attributes.get("today_export_kwh", 0.0))
+                self._today_export_price = float(last_state.attributes.get("today_export_price", 0.0))
+                self._today_house_consumption_cost = float(last_state.attributes.get("today_house_consumption_cost", 0.0))
 
-            self._last_load_value = last_state.attributes.get("last_load_value")
-            self._last_import_value = last_state.attributes.get("last_import_value")
-            self._last_export_value = last_state.attributes.get("last_export_value")
-            self._last_day = last_state.attributes.get("last_day", dt_util.now().day)
+                self._last_load_value = last_state.attributes.get("last_load_value")
+                self._last_import_value = last_state.attributes.get("last_import_value")
+                self._last_export_value = last_state.attributes.get("last_export_value")
+                self._last_day = last_state.attributes.get("last_day", now.day)
+                self._last_date = today_str
         else:
-            self._state = 0.0
-            self._today_import_kwh = 0.0
-            self._today_import_price = 0.0
-            self._today_export_kwh = 0.0
-            self._today_export_price = 0.0
-            self._today_house_consumption_cost = 0.0
+            self._reset_today(now.day, today_str)
             self._last_load_value = None
             self._last_import_value = None
             self._last_export_value = None
-            self._last_day = dt_util.now().day
 
         # Listen to state changes of source sensors
         self.async_on_remove(
@@ -4760,9 +4889,11 @@ class EmsTodayProfitSensor(RestoreSensor, SensorEntity):
     async def _async_midnight_trigger(self, datetime_now) -> None:
         """Reset profit metrics at midnight."""
         now = dt_util.now()
-        ems_log(self.hass, _LOGGER, logging.INFO, "EMS today profit midnight reset triggered")
-        self._reset_today(now.day)
-        self.async_write_ha_state()
+        now_date = now.strftime("%Y-%m-%d")
+        if now_date != self._last_date or now.day != self._last_day:
+            ems_log(self.hass, _LOGGER, logging.INFO, "EMS today profit midnight reset triggered")
+            self._reset_today(now.day, now_date)
+            self.async_write_ha_state()
 
     def _get_current_prices(self) -> tuple[float, float]:
         """Get current buy and sell prices."""
@@ -4803,23 +4934,22 @@ class EmsTodayProfitSensor(RestoreSensor, SensorEntity):
             return
 
         now = dt_util.now()
-        if now.day != self._last_day:
-            self._reset_today(now.day)
+        now_date = now.strftime("%Y-%m-%d")
+        if now_date != self._last_date or now.day != self._last_day:
+            self._reset_today(now.day, now_date)
 
-        if self._last_load_value is None:
-            self._last_load_value = new_value
-            self.async_write_ha_state()
-            return
-
-        delta = new_value - self._last_load_value
-        if delta < 0:
-            self._last_load_value = new_value
-            self.async_write_ha_state()
+        delta, updated_baseline, should_write = _compute_safe_counter_delta(
+            self.hass, self._load_consumption_sensor_id, new_value, self._last_load_value
+        )
+        if delta is None:
+            self._last_load_value = updated_baseline
+            if should_write:
+                self.async_write_ha_state()
             return
 
         buy_price, _ = self._get_current_prices()
         self._today_house_consumption_cost = round(self._today_house_consumption_cost + delta * buy_price, 4)
-        self._last_load_value = new_value
+        self._last_load_value = updated_baseline
         self._update_profit()
 
     async def _async_export_changed(self, event) -> None:
@@ -4834,24 +4964,23 @@ class EmsTodayProfitSensor(RestoreSensor, SensorEntity):
             return
 
         now = dt_util.now()
-        if now.day != self._last_day:
-            self._reset_today(now.day)
+        now_date = now.strftime("%Y-%m-%d")
+        if now_date != self._last_date or now.day != self._last_day:
+            self._reset_today(now.day, now_date)
 
-        if self._last_export_value is None:
-            self._last_export_value = new_value
-            self.async_write_ha_state()
-            return
-
-        delta = new_value - self._last_export_value
-        if delta < 0:
-            self._last_export_value = new_value
-            self.async_write_ha_state()
+        delta, updated_baseline, should_write = _compute_safe_counter_delta(
+            self.hass, self._grid_export_sensor_id, new_value, self._last_export_value
+        )
+        if delta is None:
+            self._last_export_value = updated_baseline
+            if should_write:
+                self.async_write_ha_state()
             return
 
         _, sell_price = self._get_current_prices()
         self._today_export_kwh = round(self._today_export_kwh + delta, 4)
         self._today_export_price = round(self._today_export_price + delta * sell_price, 4)
-        self._last_export_value = new_value
+        self._last_export_value = updated_baseline
         self._update_profit()
 
     async def _async_import_changed(self, event) -> None:
@@ -4866,27 +4995,26 @@ class EmsTodayProfitSensor(RestoreSensor, SensorEntity):
             return
 
         now = dt_util.now()
-        if now.day != self._last_day:
-            self._reset_today(now.day)
+        now_date = now.strftime("%Y-%m-%d")
+        if now_date != self._last_date or now.day != self._last_day:
+            self._reset_today(now.day, now_date)
 
-        if self._last_import_value is None:
-            self._last_import_value = new_value
-            self.async_write_ha_state()
-            return
-
-        delta = new_value - self._last_import_value
-        if delta < 0:
-            self._last_import_value = new_value
-            self.async_write_ha_state()
+        delta, updated_baseline, should_write = _compute_safe_counter_delta(
+            self.hass, self._grid_import_sensor_id, new_value, self._last_import_value
+        )
+        if delta is None:
+            self._last_import_value = updated_baseline
+            if should_write:
+                self.async_write_ha_state()
             return
 
         buy_price, _ = self._get_current_prices()
         self._today_import_kwh = round(self._today_import_kwh + delta, 4)
         self._today_import_price = round(self._today_import_price + delta * buy_price, 4)
-        self._last_import_value = new_value
+        self._last_import_value = updated_baseline
         self._update_profit()
 
-    def _reset_today(self, current_day: int) -> None:
+    def _reset_today(self, current_day: int, current_date: str | None = None) -> None:
         """Reset daily accumulators."""
         self._today_import_kwh = 0.0
         self._today_import_price = 0.0
@@ -4894,6 +5022,7 @@ class EmsTodayProfitSensor(RestoreSensor, SensorEntity):
         self._today_export_price = 0.0
         self._today_house_consumption_cost = 0.0
         self._last_day = current_day
+        self._last_date = current_date or dt_util.now().strftime("%Y-%m-%d")
         self._state = 0.0
 
     def _update_profit(self) -> None:
@@ -6447,7 +6576,7 @@ class EmsConversionLossesTodaySensor(RestoreSensor, SensorEntity):
         self.entity_id = "sensor.ems_conversion_losses_today"
 
         self._midnight_soc: float | None = None
-        self._last_reset_day: int = dt_util.now().day
+        self._last_reset_day: str = dt_util.now().strftime("%Y-%m-%d")
         self._current_soc: float | None = None
         self._current_energy_kwh: float = 0.0
         self._midnight_energy_kwh: float = 0.0
@@ -6522,11 +6651,15 @@ class EmsConversionLossesTodaySensor(RestoreSensor, SensorEntity):
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         last_state = await self.async_get_last_state()
+        now = dt_util.now()
+        today_str = now.strftime("%Y-%m-%d")
+        restored_date = _resolve_restored_reset_date(last_state, now)
+        self._last_reset_day = restored_date
         if last_state and last_state.attributes:
-            restored_midnight = last_state.attributes.get("midnight_soc")
-            if restored_midnight is not None and restored_midnight < 90.0:
-                self._midnight_soc = restored_midnight
-            self._last_reset_day = last_state.attributes.get("last_reset_day", dt_util.now().day)
+            if restored_date == today_str:
+                restored_midnight = last_state.attributes.get("midnight_soc")
+                if restored_midnight is not None and restored_midnight < 90.0:
+                    self._midnight_soc = restored_midnight
             self._rte_pct = float(last_state.attributes.get("round_trip_efficiency_pct", 90.0))
 
         watch_entities = [e for e in [
@@ -6553,7 +6686,11 @@ class EmsConversionLossesTodaySensor(RestoreSensor, SensorEntity):
         self._weekly_sensor = weekly_sensor
 
     @callback
-    def _handle_midnight(self, now) -> None:
+    def _handle_midnight(self, _now) -> None:
+        now = dt_util.now()
+        now_date = now.strftime("%Y-%m-%d")
+        if now_date == self._last_reset_day:
+            return
         # Commit yesterday's completed stats to weekly history before reset
         if getattr(self, "_weekly_sensor", None) is not None:
             try:
@@ -6565,10 +6702,14 @@ class EmsConversionLossesTodaySensor(RestoreSensor, SensorEntity):
             except Exception as err:
                 _LOGGER.warning("Failed to record daily stats to weekly loss sensor: %s", err)
 
-        self._last_reset_day = now.day
-        soc = self._get_float(self._bat_soc_entity_id)
-        if soc is not None:
-            self._midnight_soc = soc
+        self._last_reset_day = now_date
+        if now.hour == 0 and now.minute <= 5:
+            soc = self._get_float(self._bat_soc_entity_id)
+            if soc is not None:
+                self._midnight_soc = soc
+        else:
+            # Restarted later in the day: let _calculate_losses() infer midnight SOC via net_kwh
+            self._midnight_soc = None
         self._calculate_losses()
         self.async_write_ha_state()
         self._notify_children()
@@ -6592,12 +6733,26 @@ class EmsConversionLossesTodaySensor(RestoreSensor, SensorEntity):
 
     def _calculate_losses(self) -> None:
         now = dt_util.now()
-        if now.day != self._last_reset_day:
+        if now.strftime("%Y-%m-%d") != self._last_reset_day:
             self._handle_midnight(now)
             return
 
         soc = self._get_float(self._bat_soc_entity_id)
-        cap = self._get_float(self._bat_capacity_entity_id) or self._fallback_capacity
+        cap = None
+        if self._bat_capacity_entity_id and self.hass:
+            cap_state = self.hass.states.get(self._bat_capacity_entity_id)
+            if cap_state and cap_state.state not in (None, "unknown", "unavailable"):
+                try:
+                    raw_cap = float(cap_state.state)
+                    if raw_cap > 0.0:
+                        unit = str(cap_state.attributes.get("unit_of_measurement") or "").strip().lower()
+                        if unit == "wh" or raw_cap > 100.0:
+                            raw_cap /= 1000.0
+                        cap = raw_cap
+                except (ValueError, TypeError):
+                    pass
+        if cap is None:
+            cap = float(self._fallback_capacity)
 
         self._charge_today_kwh = self._get_float(self._charge_sensor_id) or 0.0
         self._discharge_today_kwh = self._get_float(self._discharge_sensor_id) or 0.0
@@ -6960,7 +7115,7 @@ class EmsDailyEnergyFlowSensorBase(RestoreSensor, SensorEntity):
         self._last_update_ts: float | None = None
         self._last_state_write_ts: float = 0.0
         self._last_state_write_kwh: float = 0.0
-        self._last_reset_day: int = dt_util.now().day
+        self._last_reset_day: str = dt_util.now().strftime("%Y-%m-%d")
         self._history_7d: list[dict[str, Any]] = []
 
     @property
@@ -6999,6 +7154,7 @@ class EmsDailyEnergyFlowSensorBase(RestoreSensor, SensorEntity):
             except (ValueError, TypeError):
                 self._today_kwh = 0.0
 
+        now = dt_util.now()
         if last_state and last_state.attributes:
             hist = last_state.attributes.get("history_7_days")
             if isinstance(hist, list):
@@ -7006,11 +7162,10 @@ class EmsDailyEnergyFlowSensorBase(RestoreSensor, SensorEntity):
                     {"date": str(d.get("date")), "kwh": float(d.get("kwh", 0.0))}
                     for d in hist if isinstance(d, dict) and "date" in d
                 ][-7:]
-            self._last_reset_day = last_state.attributes.get("last_reset_day", dt_util.now().day)
+        self._last_reset_day = _resolve_restored_reset_date(last_state, now)
 
         # Midnight reset check if restarted on another day
-        now = dt_util.now()
-        if now.day != self._last_reset_day:
+        if now.strftime("%Y-%m-%d") != self._last_reset_day:
             self._archive_and_reset(now)
 
         self.async_on_remove(
@@ -7018,8 +7173,10 @@ class EmsDailyEnergyFlowSensorBase(RestoreSensor, SensorEntity):
         )
 
     @callback
-    def _handle_midnight(self, now) -> None:
-        self._archive_and_reset(now)
+    def _handle_midnight(self, _now) -> None:
+        now = dt_util.now()
+        if now.strftime("%Y-%m-%d") != self._last_reset_day:
+            self._archive_and_reset(now)
         self.async_write_ha_state()
 
     def _archive_and_reset(self, now) -> None:
@@ -7032,11 +7189,14 @@ class EmsDailyEnergyFlowSensorBase(RestoreSensor, SensorEntity):
         if len(self._history_7d) > 7:
             self._history_7d = self._history_7d[-7:]
         self._today_kwh = 0.0
-        self._last_reset_day = now.day
+        self._last_reset_day = now.strftime("%Y-%m-%d")
         self._last_state_write_kwh = 0.0
         self._last_update_ts = None
 
     def add_power_sample(self, power_w: float, now_ts: float, cap_max_kwh: float | None = None) -> None:
+        now = dt_util.now()
+        if now.strftime("%Y-%m-%d") != self._last_reset_day:
+            self._archive_and_reset(now)
         self._current_power_w = power_w
         if self._last_update_ts is not None:
             dt_s = now_ts - self._last_update_ts
@@ -7121,6 +7281,36 @@ class EmsDailyEnergyAccountingCoordinator:
         except (ValueError, TypeError):
             return default
 
+    def _get_power_w(self, entity_id: str | None, default: float | None = 0.0) -> float | None:
+        if not entity_id or not self._hass:
+            return default
+        state = self._hass.states.get(entity_id)
+        if not state or state.state in (None, "unknown", "unavailable"):
+            return default
+        try:
+            val = float(state.state)
+        except (ValueError, TypeError):
+            return default
+        unit = str(state.attributes.get("unit_of_measurement") or "").strip().lower()
+        return val * 1000.0 if unit in ("kw", "квт") else val
+
+    def _get_energy_kwh(self, entity_id: str | None, default: float | None = None) -> float | None:
+        if not entity_id or not self._hass:
+            return default
+        state = self._hass.states.get(entity_id)
+        if not state or state.state in (None, "unknown", "unavailable"):
+            return default
+        try:
+            val = float(state.state)
+        except (ValueError, TypeError):
+            return default
+        unit = str(state.attributes.get("unit_of_measurement") or "").strip().lower()
+        if unit == "wh":
+            return val / 1000.0
+        if unit == "mwh":
+            return val * 1000.0
+        return val
+
     def async_start(self) -> None:
         # Resolve grid power sensor fallback if not explicit
         if not self._grid_power_id or not self._hass.states.get(self._grid_power_id):
@@ -7138,6 +7328,12 @@ class EmsDailyEnergyAccountingCoordinator:
             self._unsub.append(
                 async_track_state_change_event(self._hass, watch, self._handle_power_update)
             )
+        # Periodic 15s tick so stationary power isn't dropped by the dt_s <= 30.0 filter
+        self._unsub.append(
+            async_track_time_interval(
+                self._hass, self._handle_power_update, timedelta(seconds=15)
+            )
+        )
         # Initial run
         self._handle_power_update()
 
@@ -7153,12 +7349,12 @@ class EmsDailyEnergyAccountingCoordinator:
     def _handle_power_update(self, event=None) -> None:
         import time
         now_ts = time.time()
-        p_pv = max(0.0, float(self._get_float(self._pv_power_id, 0.0) or 0.0))
-        p_bat = float(self._get_float(self._bat_power_id, 0.0) or 0.0)
-        p_load = max(0.0, float(self._get_float(self._load_power_id, 0.0) or 0.0))
+        p_pv = max(0.0, float(self._get_power_w(self._pv_power_id, 0.0) or 0.0))
+        p_bat = float(self._get_power_w(self._bat_power_id, 0.0) or 0.0)
+        p_load = max(0.0, float(self._get_power_w(self._load_power_id, 0.0) or 0.0))
 
         # Grid power: negative = export, positive = import
-        p_grid_val = self._get_float(self._grid_power_id, None)
+        p_grid_val = self._get_power_w(self._grid_power_id, None)
         if p_grid_val is not None:
             p_grid = float(p_grid_val)
         else:
@@ -7181,8 +7377,8 @@ class EmsDailyEnergyAccountingCoordinator:
         export_from_bat = max(0.0, p_grid_exp - pv_surplus)
         p_bat_to_grid = min(p_bat_dis, export_from_bat)
 
-        cap_chg = self._get_float(self._bat_charge_today_id, None)
-        cap_exp = self._get_float(self._grid_export_today_id, None)
+        cap_chg = self._get_energy_kwh(self._bat_charge_today_id, None)
+        cap_exp = self._get_energy_kwh(self._grid_export_today_id, None)
 
         self._pv_sensor.add_power_sample(p_pv_to_bat, now_ts, cap_chg)
         self._grid_sensor.add_power_sample(p_bat_to_grid, now_ts, cap_exp)
@@ -7508,6 +7704,7 @@ class EmsMonthlySellableEnergySensor(RestoreSensor, SensorEntity):
             "baseline_source": "none",
             "last_valid_ts": None,
             "is_total_monthly": False,
+            "pending_monthly_reset": False,
         }
 
     @property
@@ -7587,9 +7784,11 @@ class EmsMonthlySellableEnergySensor(RestoreSensor, SensorEntity):
             val = float(st.state)
         except (ValueError, TypeError):
             return None, False
-        unit = (st.attributes.get("unit_of_measurement") or "").strip()
-        if unit == "Wh":
+        unit = (st.attributes.get("unit_of_measurement") or "").strip().lower()
+        if unit == "wh":
             val = val / 1000.0
+        elif unit == "mwh":
+            val = val * 1000.0
         state_class = (st.attributes.get("state_class") or "").strip().lower()
         return val, (state_class == "total")
 
@@ -7601,6 +7800,27 @@ class EmsMonthlySellableEnergySensor(RestoreSensor, SensorEntity):
             return None
 
         val, is_total = self._read_sensor_float(sensor_id)
+        prev_val = ch["current_val"]
+        if val is not None:
+            now_local = dt_util.now()
+            is_month_start_window = (now_local.day == 1 and now_local.hour == 0 and now_local.minute < 5)
+            allow_total_reset = is_total and (ch.get("pending_monthly_reset", False) or is_month_start_window)
+            if val <= 0.0:
+                if allow_total_reset:
+                    ch["pending_monthly_reset"] = False
+                else:
+                    ref_vals = [prev_val, ch["last_closed_state"], ch["baseline_state"]]
+                    if any(r is not None and float(r) > 1.0 for r in ref_vals):
+                        _LOGGER.warning(
+                            "EMS Monthly Export: Ignoring transient %.4f reading for %s (refs=%s)",
+                            val,
+                            sensor_id,
+                            ref_vals,
+                        )
+                        val = None
+            elif ch.get("pending_monthly_reset", False) and prev_val is not None and val < float(prev_val) - 1.0:
+                ch["pending_monthly_reset"] = False
+
         now_ts = time.monotonic()
         if val is not None:
             ch["current_val"] = val
@@ -7844,6 +8064,9 @@ class EmsMonthlySellableEnergySensor(RestoreSensor, SensorEntity):
             if is_total:
                 ch["is_total_monthly"] = True
                 ch["baseline_source"] = "direct_total"
+                ch["current_val"] = None
+                ch["last_valid_ts"] = None
+                ch["pending_monthly_reset"] = True
             elif snap_val is not None:
                 ch["current_val"] = snap_val
                 ch["baseline_state"] = float(snap_val)
