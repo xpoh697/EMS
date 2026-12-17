@@ -913,12 +913,25 @@ class BoilerCard extends HTMLElement {
 
     this._hass          = null;
     this._entities      = null;
-    this._configLoading = false;
-    this._configError   = null;
-    this._cardConfig    = {};
+    this._configLoading    = false;
+    this._configError      = null;
+    this._configRetryAfter = 0;
+    this._configRetryTimer = null;
+    this._cardConfig       = {};
     this._skeletonBuilt = false;   // full DOM built?
     this._prevKey       = null;    // cheap dirty-check string
     this._scheduleNeedsUpdate = true;
+  }
+
+  _clearConfigRetryTimer() {
+    if (this._configRetryTimer !== null) {
+      clearTimeout(this._configRetryTimer);
+      this._configRetryTimer = null;
+    }
+  }
+
+  disconnectedCallback() {
+    this._clearConfigRetryTimer();
   }
 
   // ── Lovelace hooks ───────────────────────────────────────────────────────
@@ -930,7 +943,7 @@ class BoilerCard extends HTMLElement {
   set hass(hass) {
     this._hass = hass;
 
-    if (!this._entities && !this._configLoading && !this._configError) {
+    if (!this._entities && !this._configLoading && !this._configError && Date.now() >= this._configRetryAfter) {
       this._fetchEntities();
       return;
     }
@@ -968,8 +981,9 @@ class BoilerCard extends HTMLElement {
     const hdr = document.createElement("div");
     hdr.className = "card-header";
     hdr.innerHTML = `
-      <span class="title">${this._cardConfig.title || "🔥 Бойлер"}</span>
+      <span class="title"></span>
       <span class="ver">v${CARD_VERSION}</span>`;
+    hdr.querySelector(".title").textContent = this._cardConfig.title || "🔥 Бойлер";
     card.appendChild(hdr);
 
     // Tabs Container
@@ -2041,15 +2055,21 @@ class BoilerCard extends HTMLElement {
       return;
     }
 
-    const startHour = new Date().getHours();
+    const now = new Date();
+    const startHour = now.getHours();
+    const localTodayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
     let todayCount = 0;
     let tomorrowCount = 0;
 
     schedule.forEach((slot, i) => {
+      const slotDate = String(slot.date || "");
+      if (slotDate && slotDate < localTodayStr) {
+        return;
+      }
+
       const tile = document.createElement("div");
       const modeName = slot.mode || "IDLE";
       // Check if this slot has a boiler override
-      const slotDate = String(slot.date || "");
       const slotHour = String(slot.hour);
       const rawOv = (boilerOverrides[slotDate] && (
         boilerOverrides[slotDate][slotHour] !== undefined ? boilerOverrides[slotDate][slotHour] :
@@ -2106,7 +2126,8 @@ class BoilerCard extends HTMLElement {
         this._showSlotDetails(slot, boilerOverrides);
       });
 
-      if (startHour + i < 24) {
+      const isToday = slotDate ? (slotDate === localTodayStr) : (startHour + i < 24);
+      if (isToday) {
         gridToday.appendChild(tile);
         todayCount++;
       } else {
@@ -2175,7 +2196,7 @@ class BoilerCard extends HTMLElement {
       if (slot.temp_gas_start != null && slot.temp_elec_start != null) {
         return total > 0 ? (slot.temp_gas_start * volGas + slot.temp_elec_start * volElec) / total : (slot.temp_gas_start + slot.temp_elec_start) / 2.0;
       }
-      return None;
+      return null;
     };
     const getSysEnd = () => {
       if (slot.temp_sys_end != null) return slot.temp_sys_end;
@@ -2183,7 +2204,7 @@ class BoilerCard extends HTMLElement {
       if (slot.temp_gas_end != null && slot.temp_elec_end != null) {
         return total > 0 ? (slot.temp_gas_end * volGas + slot.temp_elec_end * volElec) / total : (slot.temp_gas_end + slot.temp_elec_end) / 2.0;
       }
-      return None;
+      return null;
     };
 
     // Function to get temp_dhw
@@ -2517,6 +2538,7 @@ class BoilerCard extends HTMLElement {
 
   // ── WebSocket fetch (once) ───────────────────────────────────────────────
   async _fetchEntities() {
+    this._clearConfigRetryTimer();
     this._configLoading = true;
     this._renderLoading("Загружаем конфиг из EMS…");
 
@@ -2528,11 +2550,30 @@ class BoilerCard extends HTMLElement {
 
       console.info("[boiler-card] WS config received:", result);
 
-      this._entities    = result;
-      this._configError = null;
+      this._clearConfigRetryTimer();
+      this._entities         = result;
+      this._configError      = null;
+      this._configRetryAfter = 0;
     } catch (err) {
-      this._configError = err.message || "Не удалось получить конфиг из EMS";
-      this._renderError(this._configError);
+      const errCode = err && err.code;
+      const errMsg = (err && err.message) || "Не удалось получить конфиг из EMS";
+      if (errCode === "not_ready" || errCode === "unknown_command") {
+        this._configError = null;
+        this._configRetryAfter = Date.now() + 5000;
+        this._renderLoading(errMsg);
+        this._clearConfigRetryTimer();
+        this._configRetryTimer = setTimeout(() => {
+          this._configRetryTimer = null;
+          if (!this._entities && !this._configLoading && !this._configError && this._hass && this.isConnected) {
+            this._fetchEntities();
+          }
+        }, 5000);
+      } else {
+        this._clearConfigRetryTimer();
+        this._configError = errMsg;
+        this._configRetryAfter = Infinity;
+        this._renderError(this._configError);
+      }
     } finally {
       this._configLoading = false;
     }
@@ -2549,14 +2590,16 @@ class BoilerCard extends HTMLElement {
       <style>${STYLES}</style>
       <ha-card>
         <div class="card-header">
-          <span class="title">${this._cardConfig.title || "🔥 Бойлер"}</span>
+          <span class="title"></span>
           <span class="ver">v${CARD_VERSION}</span>
         </div>
         <div class="state-msg">
           <ha-circular-progress active indeterminate></ha-circular-progress>
-          <span>${msg}</span>
+          <span class="state-msg-text"></span>
         </div>
       </ha-card>`;
+    this.shadowRoot.querySelector(".title").textContent = this._cardConfig.title || "🔥 Бойлер";
+    this.shadowRoot.querySelector(".state-msg-text").textContent = String(msg ?? "");
     this._skeletonBuilt = false;
   }
 
@@ -2565,14 +2608,16 @@ class BoilerCard extends HTMLElement {
       <style>${STYLES}</style>
       <ha-card>
         <div class="card-header">
-          <span class="title">${this._cardConfig.title || "🔥 Бойлер"}</span>
+          <span class="title"></span>
           <span class="ver">v${CARD_VERSION}</span>
         </div>
         <div class="state-msg error">
           <ha-icon icon="mdi:alert-circle-outline"></ha-icon>
-          <span>${msg}</span>
+          <span class="state-msg-text"></span>
         </div>
       </ha-card>`;
+    this.shadowRoot.querySelector(".title").textContent = this._cardConfig.title || "🔥 Бойлер";
+    this.shadowRoot.querySelector(".state-msg-text").textContent = String(msg ?? "");
     this._skeletonBuilt = false;
   }
 }

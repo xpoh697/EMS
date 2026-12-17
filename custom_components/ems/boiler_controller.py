@@ -44,6 +44,9 @@ class BoilerController:
         self._dhw_daily_profiles = {}
         self._dhw_hourly_profile = [0.0] * 24
         self._cold_hourly_profile = [0.0] * 24
+        self._water_stats_date = None
+        self._water_stats_hour = None
+        self._dhw_ema_finalized_hours = set()
         self._overnight_state: dict = {}
         self._overnight_pending: dict = {}
         
@@ -826,30 +829,115 @@ class BoilerController:
     def _is_water_flowing(self) -> bool:
         return self._get_water_flow_rate() > 0.5
 
+    @staticmethod
+    def _dhw_hour_sort_key(hour_key: str) -> tuple[str, int]:
+        """Sort key (date_str, int_hour) for finalized DHW hour keys."""
+        date_part, sep, hour_part = str(hour_key).rpartition(":")
+        if not sep:
+            return (str(hour_key), -1)
+        try:
+            return (date_part, int(hour_part))
+        except ValueError:
+            return (str(hour_key), -1)
+
+    @staticmethod
+    def _normalize_dhw_hour_key(hour_key: str) -> str:
+        """Normalize legacy 'YYYY-MM-DD:H' keys to zero-padded 'YYYY-MM-DD:HH'."""
+        date_part, sep, hour_part = str(hour_key).rpartition(":")
+        if not sep:
+            return str(hour_key)
+        try:
+            return f"{date_part}:{int(hour_part):02d}"
+        except ValueError:
+            return str(hour_key)
+
+    def _finalize_dhw_hour_ema(self, target_date: datetime.date, target_hour: int) -> None:
+        """Finalize completed hour DHW volume into the weekday EMA profile once."""
+        if not isinstance(target_hour, int) or not (0 <= target_hour < 24):
+            return
+
+        hour_key = f"{target_date.isoformat()}:{target_hour:02d}"
+        legacy_key = f"{target_date.isoformat()}:{target_hour}"
+        finalized = getattr(self, "_dhw_ema_finalized_hours", None)
+        if not isinstance(finalized, set):
+            finalized = set()
+            self._dhw_ema_finalized_hours = finalized
+        if hour_key in finalized or legacy_key in finalized:
+            return
+
+        dhw_prof = getattr(self, "_dhw_hourly_profile", None)
+        hourly_kwh = (
+            float(dhw_prof[target_hour])
+            if isinstance(dhw_prof, list) and len(dhw_prof) == 24
+            else 0.0
+        )
+        hourly_liters = max(0.0, hourly_kwh / 0.035)
+
+        weekday_str = str(target_date.weekday())
+        profiles = getattr(self, "_dhw_daily_profiles", {})
+        if not isinstance(profiles, dict):
+            profiles = {}
+        if (
+            weekday_str not in profiles
+            or not isinstance(profiles[weekday_str], list)
+            or len(profiles[weekday_str]) != 24
+        ):
+            profiles[weekday_str] = [0.0] * 24
+
+        day_prof = profiles[weekday_str]
+        day_prof[target_hour] = round(0.85 * float(day_prof[target_hour]) + 0.15 * hourly_liters, 1)
+        profiles[weekday_str] = day_prof
+        self._dhw_daily_profiles = profiles
+
+        finalized.add(hour_key)
+        if len(finalized) > 48:
+            self._dhw_ema_finalized_hours = set(
+                sorted(finalized, key=self._dhw_hour_sort_key)[-48:]
+            )
+
     def _update_water_flow_stats(self):
         """Track cold and hot water consumption volumes via thermal balance and total meter deltas."""
+        water_flow_entity = self.config.get(CONF_TOTAL_WATER_METER_SENSOR) or self.config.get(CONF_WATER_FLOW_SENSOR)
+        if not water_flow_entity:
+            return
+
         now = dt_util.now()
         today_date = now.date()
+        cur_hour = now.hour
 
-        if getattr(self, "_water_stats_date", None) != today_date:
+        prev_date = getattr(self, "_water_stats_date", None)
+        prev_hour = getattr(self, "_water_stats_hour", None)
+        finalized_on_transition = False
+
+        if prev_date != today_date:
+            if prev_date is not None and prev_hour is not None:
+                self._finalize_dhw_hour_ema(prev_date, prev_hour)
+                finalized_on_transition = True
             self._water_stats_date = today_date
+            self._water_stats_hour = cur_hour
             self._today_cold_water_liters = 0.0
             self._today_hot_water_liters = 0.0
             self._today_meter_start = None
             self._dhw_hourly_profile = [0.0] * 24
             self._cold_hourly_profile = [0.0] * 24
-
-        water_flow_entity = self.config.get(CONF_TOTAL_WATER_METER_SENSOR) or self.config.get(CONF_WATER_FLOW_SENSOR)
-        if not water_flow_entity:
-            return
+        elif prev_hour is not None and prev_hour != cur_hour:
+            self._finalize_dhw_hour_ema(today_date, prev_hour)
+            self._water_stats_hour = cur_hour
+            finalized_on_transition = True
+        elif prev_hour is None:
+            self._water_stats_hour = cur_hour
 
         flow_state = self.hass.states.get(water_flow_entity)
         if not flow_state or flow_state.state in ("unknown", "unavailable", None):
+            if finalized_on_transition:
+                self._async_save_water_stats()
             return
 
         try:
             val = float(flow_state.state)
         except (ValueError, TypeError):
+            if finalized_on_transition:
+                self._async_save_water_stats()
             return
 
         unit = str(flow_state.attributes.get("unit_of_measurement", "")).lower()
@@ -908,24 +996,12 @@ class BoilerController:
             actual_dhw_step = min(meter_delta_liters, dhw_step_liters)
             self._today_hot_water_liters = min(total_today, getattr(self, "_today_hot_water_liters", 0.0) + actual_dhw_step)
             hour = now.hour
-            weekday_str = str(now.weekday())
 
             # Real-time update of current hour DHW profile (in kWh)
             dhw_prof = list(getattr(self, "_dhw_hourly_profile", [0.0] * 24))
             if len(dhw_prof) == 24:
                 dhw_prof[hour] = round(dhw_prof[hour] + actual_dhw_step * 0.035, 3)
                 self._dhw_hourly_profile = dhw_prof
-
-            profiles = getattr(self, "_dhw_daily_profiles", {})
-            if not isinstance(profiles, dict):
-                profiles = {}
-            if weekday_str not in profiles or not isinstance(profiles[weekday_str], list) or len(profiles[weekday_str]) != 24:
-                profiles[weekday_str] = [0.0] * 24
-
-            day_prof = profiles[weekday_str]
-            day_prof[hour] = round(0.85 * day_prof[hour] + 0.15 * actual_dhw_step, 1)
-            profiles[weekday_str] = day_prof
-            self._dhw_daily_profiles = profiles
 
         self._today_cold_water_liters = max(0.0, total_today - getattr(self, "_today_hot_water_liters", 0.0))
 
@@ -951,13 +1027,23 @@ class BoilerController:
         try:
             data = await self._water_store.async_load()
             if data:
-                today_str = str(dt_util.now().date())
+                now = dt_util.now()
+                today_str = str(now.date())
                 saved_date = data.get("date")
+                self._dhw_daily_profiles = data.get("dhw_daily_profiles", {})
+                raw_finalized = data.get("dhw_ema_finalized_hours", [])
+                self._dhw_ema_finalized_hours = (
+                    {self._normalize_dhw_hour_key(k) for k in raw_finalized}
+                    if isinstance(raw_finalized, list)
+                    else set()
+                )
                 if saved_date == today_str:
                     self._today_cold_water_liters = float(data.get("today_cold_water_liters", 0.0))
                     self._today_hot_water_liters = float(data.get("today_hot_water_liters", 0.0))
                     self._today_meter_start = data.get("today_meter_start")
-                    self._water_stats_date = dt_util.now().date()
+                    self._water_stats_date = now.date()
+                    saved_hour = data.get("water_stats_hour")
+                    self._water_stats_hour = int(saved_hour) if saved_hour is not None else now.hour
                     self._dhw_hourly_profile = data.get("dhw_hourly_profile", [0.0] * 24)
                     self._cold_hourly_profile = data.get("cold_hourly_profile", [0.0] * 24)
                     if self._today_cold_water_liters > 5000.0:
@@ -965,27 +1051,50 @@ class BoilerController:
                     if self._today_hot_water_liters > 2000.0:
                         self._today_hot_water_liters = 0.0
                 else:
+                    saved_dhw_prof = data.get("dhw_hourly_profile")
+                    saved_hour = data.get("water_stats_hour")
+                    if (
+                        isinstance(saved_date, str)
+                        and isinstance(saved_dhw_prof, list)
+                        and len(saved_dhw_prof) == 24
+                        and saved_hour is not None
+                    ):
+                        try:
+                            parsed_saved_date = datetime.date.fromisoformat(saved_date)
+                            self._dhw_hourly_profile = saved_dhw_prof
+                            self._finalize_dhw_hour_ema(parsed_saved_date, int(saved_hour))
+                        except (ValueError, TypeError):
+                            pass
                     self._today_cold_water_liters = 0.0
                     self._today_hot_water_liters = 0.0
                     self._today_meter_start = None
-                    self._water_stats_date = dt_util.now().date()
+                    self._water_stats_date = now.date()
+                    self._water_stats_hour = now.hour
                     self._dhw_hourly_profile = [0.0] * 24
                     self._cold_hourly_profile = [0.0] * 24
-                self._dhw_daily_profiles = data.get("dhw_daily_profiles", {})
         except Exception as err:
             _LOGGER.warning("EMS Boiler Controller: Failed to load water stats: %s", err)
 
     def _build_water_stats_data(self) -> dict:
         """Build persistent water statistics payload."""
         now = dt_util.now()
+        stats_date = getattr(self, "_water_stats_date", None) or now.date()
+        stats_hour = getattr(self, "_water_stats_hour", None)
+        if stats_hour is None:
+            stats_hour = now.hour
         return {
-            "date": str(now.date()),
+            "date": str(stats_date),
+            "water_stats_hour": stats_hour,
             "today_cold_water_liters": getattr(self, "_today_cold_water_liters", 0.0),
             "today_hot_water_liters": getattr(self, "_today_hot_water_liters", 0.0),
             "today_meter_start": getattr(self, "_today_meter_start", None),
             "dhw_daily_profiles": getattr(self, "_dhw_daily_profiles", {}),
             "dhw_hourly_profile": getattr(self, "_dhw_hourly_profile", [0.0] * 24),
             "cold_hourly_profile": getattr(self, "_cold_hourly_profile", [0.0] * 24),
+            "dhw_ema_finalized_hours": sorted(
+                getattr(self, "_dhw_ema_finalized_hours", set()),
+                key=self._dhw_hour_sort_key,
+            )[-48:],
         }
 
     def _async_save_water_stats(self):

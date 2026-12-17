@@ -60,7 +60,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not hass.data[DOMAIN].get("_view_registered"):
         if getattr(hass, "http", None) is not None:
             www_path = Path(__file__).parent / "www"
-            hass.http.register_view(CardStaticView(www_path))
+            hass.http.register_view(CardStaticView(www_path, hass))
         hass.data[DOMAIN]["_view_registered"] = True
     
     # Defer Lovelace card database resource registration to prevent startup deadlocks
@@ -147,7 +147,12 @@ async def ws_get_boiler_config(hass: HomeAssistant, connection: websocket_api.Ac
     """Return boiler entity_ids so the JS card does not need manual YAML config."""
     entry_id = msg.get("entry_id")
 
-    if not entry_id:
+    if entry_id:
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if not entry or entry.domain != DOMAIN:
+            connection.send_error(msg["id"], "not_found", f"EMS config entry '{entry_id}' not found")
+            return
+    else:
         entries = hass.config_entries.async_entries(DOMAIN)
         if not entries:
             connection.send_error(msg["id"], "not_found", "No EMS integration configured")
@@ -155,11 +160,12 @@ async def ws_get_boiler_config(hass: HomeAssistant, connection: websocket_api.Ac
         entry_id = entries[0].entry_id
 
     ems_data = hass.data.get(DOMAIN, {})
-    if entry_id not in ems_data:
+    entry_data = ems_data.get(entry_id) if isinstance(ems_data, dict) else None
+    if not isinstance(entry_data, dict) or "boiler_controller" not in entry_data:
         connection.send_error(msg["id"], "not_ready", "EMS integration is still loading, try again in a moment")
         return
 
-    config = ems_data[entry_id]
+    config = entry_data
 
     # Look up actual entity_id for the EMS load_consumption sensor via entity registry
     from homeassistant.helpers import entity_registry as er
@@ -197,7 +203,13 @@ async def ws_get_history_30_days(hass: HomeAssistant, connection: websocket_api.
     """Return 30 days of hourly history statistics for unified chart."""
     _LOGGER.debug("ws_get_history_30_days: called with msg %s", msg)
     entry_id = msg.get("entry_id")
-    if not entry_id:
+    if entry_id:
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if not entry or entry.domain != DOMAIN:
+            _LOGGER.error("ws_get_history_30_days: EMS config entry '%s' not found", entry_id)
+            connection.send_error(msg["id"], "not_found", f"EMS config entry '{entry_id}' not found")
+            return
+    else:
         entries = hass.config_entries.async_entries(DOMAIN)
         if not entries:
             _LOGGER.error("ws_get_history_30_days: No EMS integration configured")
@@ -207,12 +219,13 @@ async def ws_get_history_30_days(hass: HomeAssistant, connection: websocket_api.
 
     _LOGGER.debug("ws_get_history_30_days: resolved entry_id=%s", entry_id)
     ems_data = hass.data.get(DOMAIN, {})
-    if entry_id not in ems_data:
+    entry_data = ems_data.get(entry_id) if isinstance(ems_data, dict) else None
+    if not isinstance(entry_data, dict) or "storage" not in entry_data:
         _LOGGER.error("ws_get_history_30_days: EMS integration is still loading")
         connection.send_error(msg["id"], "not_ready", "EMS integration is still loading")
         return
 
-    config = ems_data[entry_id]
+    config = entry_data
 
     from .const import (
         CONF_TOTAL_LOAD_CONSUMPTION,
@@ -560,8 +573,9 @@ class CardStaticView(HomeAssistantView):
     requires_auth = False
     cors_allowed = True
 
-    def __init__(self, www_path: Path) -> None:
+    def __init__(self, www_path: Path, hass: HomeAssistant | None = None) -> None:
         self._www_path = www_path
+        self._hass = hass
 
     async def get(self, request, filename: str):
         """Handle GET request for static files."""
@@ -569,7 +583,12 @@ class CardStaticView(HomeAssistantView):
             return web.Response(status=404)
 
         file_path = self._www_path / filename
-        if not file_path.exists():
+        hass = self._hass or request.app.get("hass")
+        if hass is not None:
+            is_file = await hass.async_add_executor_job(file_path.is_file)
+        else:
+            is_file = file_path.is_file()
+        if not is_file:
             return web.Response(status=404)
 
         try:

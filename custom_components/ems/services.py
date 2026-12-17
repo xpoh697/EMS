@@ -84,12 +84,32 @@ CLEAR_BOILER_OVERRIDE_SCHEMA = vol.Schema({
 })
 
 
+def _get_entry_data(hass: HomeAssistant, entry_id: str) -> dict | None:
+    """Safely fetch config entry data dict from hass.data."""
+    domain_data = hass.data.get(DOMAIN)
+    if not isinstance(domain_data, dict):
+        return None
+    entry_data = domain_data.get(entry_id)
+    if not isinstance(entry_data, dict):
+        return None
+    return entry_data
+
+
 async def async_setup_services(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Set up EMS services."""
-    storage = hass.data[DOMAIN][entry.entry_id]["storage"]
+    entry_data = _get_entry_data(hass, entry.entry_id)
+    if not entry_data or not entry_data.get("storage"):
+        _LOGGER.error("Storage not initialized for config entry %s; cannot set up EMS services", entry.entry_id)
+        return
 
     async def handle_set_override(call: ServiceCall) -> None:
         """Handle setting a manual override."""
+        cur_entry_data = _get_entry_data(hass, entry.entry_id)
+        storage = cur_entry_data.get("storage") if cur_entry_data else None
+        if not storage:
+            _LOGGER.error("Storage not initialized for config entry %s", entry.entry_id)
+            return
+
         date_str = call.data.get("date") or dt_util.now().strftime("%Y-%m-%d")
         hour = call.data["hour"]
         action = call.data["action"]
@@ -111,6 +131,12 @@ async def async_setup_services(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     async def handle_clear_override(call: ServiceCall) -> None:
         """Handle clearing a manual override."""
+        cur_entry_data = _get_entry_data(hass, entry.entry_id)
+        storage = cur_entry_data.get("storage") if cur_entry_data else None
+        if not storage:
+            _LOGGER.error("Storage not initialized for config entry %s", entry.entry_id)
+            return
+
         date_str = call.data.get("date") or dt_util.now().strftime("%Y-%m-%d")
         hour = call.data["hour"]
         await storage.async_clear_override(date_str, hour)
@@ -119,6 +145,12 @@ async def async_setup_services(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     async def handle_clear_all_overrides(call: ServiceCall) -> None:
         """Handle clearing all manual overrides."""
+        cur_entry_data = _get_entry_data(hass, entry.entry_id)
+        storage = cur_entry_data.get("storage") if cur_entry_data else None
+        if not storage:
+            _LOGGER.error("Storage not initialized for config entry %s", entry.entry_id)
+            return
+
         await storage.async_clear_all_overrides()
         _LOGGER.debug("All manual overrides cleared via service")
         hass.bus.async_fire("ems_schedule_updated")
@@ -130,7 +162,8 @@ async def async_setup_services(hass: HomeAssistant, entry: ConfigEntry) -> None:
         target_delta = call.data.get("target_temperature_delta")
         stabilization = call.data.get("stabilization_minutes")
 
-        controller = hass.data[DOMAIN][entry.entry_id].get("boiler_controller")
+        cur_entry_data = _get_entry_data(hass, entry.entry_id)
+        controller = cur_entry_data.get("boiler_controller") if cur_entry_data else None
         if not controller:
             _LOGGER.error("Boiler controller not initialized for config entry %s", entry.entry_id)
             return
@@ -154,7 +187,8 @@ async def async_setup_services(hass: HomeAssistant, entry: ConfigEntry) -> None:
         """Handle starting manual heating."""
         mode = call.data["mode"]
         setpoint = call.data["setpoint"]
-        controller = hass.data[DOMAIN][entry.entry_id].get("boiler_controller")
+        cur_entry_data = _get_entry_data(hass, entry.entry_id)
+        controller = cur_entry_data.get("boiler_controller") if cur_entry_data else None
         if not controller:
             _LOGGER.error("Boiler controller not initialized for config entry %s", entry.entry_id)
             return
@@ -162,7 +196,8 @@ async def async_setup_services(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     async def handle_stop_manual_heating(call: ServiceCall) -> None:
         """Handle stopping manual heating."""
-        controller = hass.data[DOMAIN][entry.entry_id].get("boiler_controller")
+        cur_entry_data = _get_entry_data(hass, entry.entry_id)
+        controller = cur_entry_data.get("boiler_controller") if cur_entry_data else None
         if not controller:
             _LOGGER.error("Boiler controller not initialized for config entry %s", entry.entry_id)
             return
@@ -181,7 +216,8 @@ async def async_setup_services(hass: HomeAssistant, entry: ConfigEntry) -> None:
     async def handle_reset_calibration(call: ServiceCall) -> None:
         """Handle resetting boiler calibration."""
         reset_type = call.data.get("reset_type", "all")
-        controller = hass.data[DOMAIN][entry.entry_id].get("boiler_controller")
+        cur_entry_data = _get_entry_data(hass, entry.entry_id)
+        controller = cur_entry_data.get("boiler_controller") if cur_entry_data else None
         if not controller:
             _LOGGER.error("Boiler controller not initialized for config entry %s", entry.entry_id)
             return
@@ -203,7 +239,8 @@ async def async_setup_services(hass: HomeAssistant, entry: ConfigEntry) -> None:
     async def handle_reset_efficiency_history(call: ServiceCall) -> None:
         """Handle resetting or removing an outlier day from battery efficiency history."""
         target_date = call.data.get("date")
-        sensor = hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).get("weekly_loss_sensor")
+        cur_entry_data = _get_entry_data(hass, entry.entry_id)
+        sensor = cur_entry_data.get("weekly_loss_sensor") if cur_entry_data else None
         if not sensor:
             _LOGGER.error("Weekly loss rate sensor not available for entry %s", entry.entry_id)
             return
@@ -225,6 +262,12 @@ async def async_setup_services(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     async def handle_set_boiler_override(call: ServiceCall) -> None:
         """Handle setting a boiler mode override for a specific hour."""
+        cur_entry_data = _get_entry_data(hass, entry.entry_id)
+        storage = cur_entry_data.get("storage") if cur_entry_data else None
+        if not storage:
+            _LOGGER.error("Storage not initialized for config entry %s", entry.entry_id)
+            return
+
         date_str = call.data.get("date") or dt_util.now().strftime("%Y-%m-%d")
         hour = call.data["hour"]
         mode = call.data["mode"]
@@ -255,6 +298,12 @@ async def async_setup_services(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     async def handle_clear_boiler_override(call: ServiceCall) -> None:
         """Handle clearing a boiler mode override for a specific hour."""
+        cur_entry_data = _get_entry_data(hass, entry.entry_id)
+        storage = cur_entry_data.get("storage") if cur_entry_data else None
+        if not storage:
+            _LOGGER.error("Storage not initialized for config entry %s", entry.entry_id)
+            return
+
         date_str = call.data.get("date") or dt_util.now().strftime("%Y-%m-%d")
         hour = call.data["hour"]
         await storage.async_clear_boiler_override(date_str, hour)
@@ -263,6 +312,12 @@ async def async_setup_services(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     async def handle_clear_all_boiler_overrides(call: ServiceCall) -> None:
         """Handle clearing all boiler mode overrides."""
+        cur_entry_data = _get_entry_data(hass, entry.entry_id)
+        storage = cur_entry_data.get("storage") if cur_entry_data else None
+        if not storage:
+            _LOGGER.error("Storage not initialized for config entry %s", entry.entry_id)
+            return
+
         await storage.async_clear_all_boiler_overrides()
         _LOGGER.debug("All boiler overrides cleared via service")
         hass.bus.async_fire("ems_schedule_updated")

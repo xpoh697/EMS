@@ -2062,6 +2062,8 @@ class EmsDpSensor(SensorEntity):
         """Handle entity registry addition."""
         await super().async_added_to_hass()
 
+        self.hass.data.setdefault(DOMAIN, {}).setdefault(self._entry_id, {})["dp_sensor"] = self
+
         # Initial calculation
         await self.async_update_strategy(force=True)
 
@@ -2136,6 +2138,10 @@ class EmsDpSensor(SensorEntity):
         if self._midnight_timer_unsub is not None:
             self._midnight_timer_unsub()
             self._midnight_timer_unsub = None
+        if getattr(self, "hass", None) is not None:
+            entry_bus = self.hass.data.get(DOMAIN, {}).get(self._entry_id)
+            if isinstance(entry_bus, dict) and entry_bus.get("dp_sensor") is self:
+                entry_bus.pop("dp_sensor", None)
         await super().async_will_remove_from_hass()
 
     async def _async_hourly_trigger(self, datetime_now) -> None:
