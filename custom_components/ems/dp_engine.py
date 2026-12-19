@@ -2219,9 +2219,9 @@ def find_best_appliance_window(
 def is_pv_snow_auto_clear(
     raw_state: Any,
     unit_of_measurement: str | None = None,
-    threshold_w: float = 1000.0,
+    threshold_w: float = 500.0,
 ) -> bool:
-    """Return True if live PV generation exceeds threshold_w (1000 W = 1 kW)."""
+    """Return True if live PV generation exceeds threshold_w (default 500 W = 0.5 kW)."""
     if raw_state in (None, "unknown", "unavailable", ""):
         return False
     try:

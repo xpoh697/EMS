@@ -278,7 +278,7 @@ class EmsPvUnderSnowSwitch(SwitchEntity):
         await self._async_set_state(False)
 
     async def async_added_to_hass(self) -> None:
-        """Listen to live PV generation and auto-clear snow mode above 1000 W."""
+        """Listen to live PV generation and auto-clear snow mode above 500 W."""
         await super().async_added_to_hass()
         if not self._pv_power_entity_id:
             return
@@ -291,9 +291,9 @@ class EmsPvUnderSnowSwitch(SwitchEntity):
             if new_state is None:
                 return
             unit = new_state.attributes.get("unit_of_measurement")
-            if is_pv_snow_auto_clear(new_state.state, unit, threshold_w=1000.0):
+            if is_pv_snow_auto_clear(new_state.state, unit, threshold_w=500.0):
                 _LOGGER.info(
-                    "EMS PV Under Snow: detected live PV generation (%s %s > 1000 W), switching to normal mode.",
+                    "EMS PV Under Snow: detected live PV generation (%s %s > 500 W), switching to normal mode.",
                     new_state.state,
                     unit or "W",
                 )
@@ -306,5 +306,5 @@ class EmsPvUnderSnowSwitch(SwitchEntity):
         cur_state = self.hass.states.get(self._pv_power_entity_id)
         if self.is_on and cur_state is not None:
             unit = cur_state.attributes.get("unit_of_measurement")
-            if is_pv_snow_auto_clear(cur_state.state, unit, threshold_w=1000.0):
+            if is_pv_snow_auto_clear(cur_state.state, unit, threshold_w=500.0):
                 self.hass.async_create_task(self.async_turn_off())

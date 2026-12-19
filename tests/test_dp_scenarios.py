@@ -3102,15 +3102,15 @@ class TestFixedTariffSupport(unittest.TestCase):
         self.assertEqual(res_tight["delay_hours"], 0)
 
     def test_is_pv_snow_auto_clear_thresholds(self):
-        """Auto-clear triggers strictly above 1000 W (handling both W and kW units)."""
+        """Auto-clear triggers strictly above 500 W (handling both W and kW units)."""
         from custom_components.ems.dp_engine import is_pv_snow_auto_clear
 
         self.assertFalse(is_pv_snow_auto_clear(None, "W"))
         self.assertFalse(is_pv_snow_auto_clear("unavailable", "W"))
-        self.assertFalse(is_pv_snow_auto_clear("1000", "W"))
-        self.assertTrue(is_pv_snow_auto_clear("1001", "W"))
-        self.assertFalse(is_pv_snow_auto_clear("0.95", "kW"))
-        self.assertTrue(is_pv_snow_auto_clear("1.05", "kW"))
+        self.assertFalse(is_pv_snow_auto_clear("500", "W"))
+        self.assertTrue(is_pv_snow_auto_clear("501", "W"))
+        self.assertFalse(is_pv_snow_auto_clear("0.45", "kW"))
+        self.assertTrue(is_pv_snow_auto_clear("0.55", "kW"))
 
     def test_compute_charge_buffer_kwh_and_dp_integration(self):
         """Charge buffer scales with daily expensive demand, caps at feasible headroom, skips flat/solar days, and raises night charge."""
@@ -3190,6 +3190,39 @@ class TestFixedTariffSupport(unittest.TestCase):
         )
         self.assertGreaterEqual(sum_with_buf["end_usable_kwh"], buf_20 - 0.2)
         self.assertGreater(sum_with_buf["planned_grid_charge_kwh"], sum_no_buf["planned_grid_charge_kwh"] + 3.5)
+
+    def test_charge_buffer_and_snow_auto_clear_edge_cases(self):
+        """Boundary values and invalid inputs for compute_charge_buffer_kwh and is_pv_snow_auto_clear."""
+        from custom_components.ems.dp_engine import (
+            compute_charge_buffer_kwh,
+            is_pv_snow_auto_clear,
+        )
+
+        # is_pv_snow_auto_clear: invalid / unavailable / negative / Cyrillic kW
+        for bad in (None, "", "unavailable", "unknown", "not_a_number", "-500"):
+            self.assertFalse(is_pv_snow_auto_clear(bad, "W"))
+        self.assertTrue(is_pv_snow_auto_clear("0.55", "кВт"))
+        self.assertFalse(is_pv_snow_auto_clear("0.45", "кВт"))
+
+        # compute_charge_buffer_kwh: empty slots, non-positive pct/capacity
+        self.assertEqual(compute_charge_buffer_kwh([], "2026-12-16", 20.0, 27.0, 0.9, 0.9, 0.05), 0.0)
+        sample_slots = [
+            {"date": "2026-12-16", "hour": 0, "buy_price": 0.50, "pv_kwh": 0.0, "consumption_kwh": 1.0},
+            {"date": "2026-12-16", "hour": 1, "buy_price": 2.00, "pv_kwh": 0.0, "consumption_kwh": 10.0},
+        ]
+        self.assertEqual(compute_charge_buffer_kwh(sample_slots, "2026-12-16", 0.0, 27.0, 0.9, 0.9, 0.05), 0.0)
+        self.assertEqual(compute_charge_buffer_kwh(sample_slots, "2026-12-16", -10.0, 27.0, 0.9, 0.9, 0.05), 0.0)
+        self.assertEqual(compute_charge_buffer_kwh(sample_slots, "2026-12-16", 20.0, 0.0, 0.9, 0.9, 0.05), 0.0)
+
+        # Target date with no matching slots -> 0.0
+        self.assertEqual(compute_charge_buffer_kwh(sample_slots, "2026-12-17", 20.0, 27.0, 0.9, 0.9, 0.05), 0.0)
+
+        # usable_capacity < net_grid_demand_dc -> 0.0 (no negative buffer)
+        self.assertEqual(compute_charge_buffer_kwh(sample_slots, "2026-12-16", 20.0, 5.0, 0.9, 0.9, 0.05), 0.0)
+
+        # charge_buffer_pct > 50 is clamped to 50%, and eta <= 0 falls back to 1.0 without ZeroDivisionError
+        buf_clamped = compute_charge_buffer_kwh(sample_slots, "2026-12-16", 100.0, 50.0, 0.0, 0.0, 0.05)
+        self.assertAlmostEqual(buf_clamped, 5.0, delta=0.01)
 
 
 if __name__ == "__main__":
