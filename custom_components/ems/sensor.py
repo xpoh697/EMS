@@ -174,6 +174,29 @@ def _safe_int(val: Any, default: int | None = None) -> int | None:
     except (ValueError, TypeError):
         return default
 
+
+def _safe_weekly_rte(hass: HomeAssistant | None, default: float = 0.865) -> float:
+    """Return validated weekly round-trip efficiency clamped to [0.50, 0.99]."""
+    if hass is None:
+        return default
+    weekly_state = hass.states.get("sensor.ems_battery_weekly_loss_rate")
+    if weekly_state and weekly_state.state not in (None, "unknown", "unavailable") and not isinstance(weekly_state.state, bool):
+        try:
+            weekly_loss_pct = float(weekly_state.state)
+            if math.isfinite(weekly_loss_pct) and 0.0 <= weekly_loss_pct <= 50.0:
+                return max(0.50, min(0.99, (100.0 - weekly_loss_pct) / 100.0))
+        except (ValueError, TypeError):
+            pass
+    raw_domain_rte = (hass.data.get(DOMAIN) or {}).get("weekly_round_trip_efficiency", default)
+    if not isinstance(raw_domain_rte, bool):
+        try:
+            domain_rte = float(raw_domain_rte)
+            if math.isfinite(domain_rte):
+                return max(0.50, min(0.99, domain_rte))
+        except (ValueError, TypeError):
+            pass
+    return default
+
 def normalize_to_utc(dt_val) -> datetime | None:
     """Нормализует datetime или строковое представление даты/времени к UTC."""
     if dt_val is None:
@@ -2846,15 +2869,7 @@ class EmsDpSensor(SensorEntity):
                     already_sold_today = 0.0
 
             has_tomorrow_prices = bool(self.hass.data.get(DOMAIN, {}).get("price_tomorrow_has_data", False))
-            weekly_state = self.hass.states.get("sensor.ems_battery_weekly_loss_rate")
-            if weekly_state and weekly_state.state not in ("unknown", "unavailable"):
-                try:
-                    weekly_loss_pct = float(weekly_state.state)
-                    weekly_rte = max(0.50, min(1.0, (100.0 - weekly_loss_pct) / 100.0))
-                except (ValueError, TypeError):
-                    weekly_rte = 0.865
-            else:
-                weekly_rte = float(self.hass.data.get(DOMAIN, {}).get("weekly_round_trip_efficiency", 0.865))
+            weekly_rte = _safe_weekly_rte(self.hass)
             tomorrow_source = self.hass.data.get(DOMAIN, {}).get("tomorrow_prices_source")
             tomorrow_is_forecast = bool(
                 self.hass.data.get(DOMAIN, {}).get("tomorrow_is_forecast", tomorrow_source == "pradcast_forecast")
@@ -3242,12 +3257,14 @@ class EmsDpSensor(SensorEntity):
         min_end_usable = min(reserve, usable_capacity) if end_horizon_reserve_enabled else 0.0
 
         # Dynamically obtain live weekly round-trip efficiency from sensor/bus
-        if weekly_rte is None:
-            weekly_rte = float(self.hass.data.get(DOMAIN, {}).get("weekly_round_trip_efficiency", 0.865))
+        weekly_rte_val = _safe_float(weekly_rte)
+        if weekly_rte_val is None or not math.isfinite(weekly_rte_val):
+            weekly_rte_val = _safe_weekly_rte(self.hass)
+        weekly_rte = max(0.50, min(0.99, weekly_rte_val))
 
         try:
-            live_eta_charge = round(math.sqrt(max(0.50, min(1.0, weekly_rte))), 4)
-            live_eta_discharge = round(math.sqrt(max(0.50, min(1.0, weekly_rte))), 4)
+            live_eta_charge = round(math.sqrt(weekly_rte), 4)
+            live_eta_discharge = round(math.sqrt(weekly_rte), 4)
         except Exception:
             live_eta_charge = 0.930
             live_eta_discharge = 0.930
@@ -4219,19 +4236,11 @@ class EmsSchedulerSensor(SensorEntity):
         current_physical_kwh = safe_capacity * (soc / 100.0) if soc is not None else safe_capacity * 0.5
 
         # Determine live battery efficiency
-        weekly_state = self.hass.states.get("sensor.ems_battery_weekly_loss_rate")
-        if weekly_state and weekly_state.state not in (None, "unknown", "unavailable"):
-            try:
-                weekly_loss_pct = float(weekly_state.state)
-                weekly_rte = max(0.50, min(1.0, (100.0 - weekly_loss_pct) / 100.0))
-            except (ValueError, TypeError):
-                weekly_rte = 0.865
-        else:
-            weekly_rte = self.hass.data.get(DOMAIN, {}).get("weekly_round_trip_efficiency", 0.865)
+        weekly_rte = _safe_weekly_rte(self.hass)
 
         try:
-            live_eta_charge = round(math.sqrt(max(0.50, min(1.0, weekly_rte))), 4)
-            live_eta_discharge = round(math.sqrt(max(0.50, min(1.0, weekly_rte))), 4)
+            live_eta_charge = round(math.sqrt(weekly_rte), 4)
+            live_eta_discharge = round(math.sqrt(weekly_rte), 4)
         except Exception:
             live_eta_charge = 0.930
             live_eta_discharge = 0.930
@@ -6790,10 +6799,15 @@ class EmsConversionLossesTodaySensor(RestoreSensor, SensorEntity):
         self._inverter_losses_kwh: float = 0.0
         self._inverter_standby_losses_kwh: float | None = None
         self._total_losses_kwh: float = 0.0
-        self._rte_pct: float = 90.0
-        self._total_losses_pct: float = 10.0
-        self._battery_losses_pct: float = 6.0
-        self._inverter_losses_pct: float = 4.0
+        self._rte_pct: float = 86.5
+        self._total_losses_pct: float = 0.0
+        self._daily_loss_estimate_pct: float = 0.0
+        self._battery_losses_pct: float = 0.0
+        self._inverter_losses_pct: float = 0.0
+        self._partial_cycle: bool = True
+        self._stored_delta_valid: bool = False
+        self._stale_charge_baseline: float | None = None
+        self._stale_discharge_baseline: float | None = None
         self._cost_loss_pln: float = 0.0
 
         self._charge_sensor_id: str | None = charge_sensor_id
@@ -6835,12 +6849,25 @@ class EmsConversionLossesTodaySensor(RestoreSensor, SensorEntity):
             "battery_midnight_energy_kwh": round(self._midnight_energy_kwh, 3),
             "battery_stored_delta_kwh": round(self._stored_delta_kwh, 3),
             "battery_losses_today_kwh": round(self._battery_losses_kwh, 3),
+            "raw_battery_losses_today_kwh": round(self._raw_battery_losses_kwh, 3),
             "inverter_ac_losses_today_kwh": round(self._inverter_losses_kwh, 3),
             "throughput_today_kwh": round(self._charge_today_kwh + self._discharge_today_kwh, 3),
             "round_trip_efficiency_pct": self._rte_pct,
             "total_losses_pct": self._total_losses_pct,
+            "daily_loss_estimate_pct": self._daily_loss_estimate_pct,
             "battery_losses_pct": self._battery_losses_pct,
             "inverter_ac_losses_pct": self._inverter_losses_pct,
+            "partial_cycle": self._partial_cycle,
+            "stored_delta_valid": self._stored_delta_valid,
+            "awaiting_counter_reset": (
+                self._stale_charge_baseline is not None or self._stale_discharge_baseline is not None
+            ),
+            "stale_charge_baseline_kwh": (
+                round(self._stale_charge_baseline, 3) if self._stale_charge_baseline is not None else None
+            ),
+            "stale_discharge_baseline_kwh": (
+                round(self._stale_discharge_baseline, 3) if self._stale_discharge_baseline is not None else None
+            ),
             "loss_cost_today_pln": self._cost_loss_pln,
             "current_soc": round(self._current_soc, 1) if self._current_soc is not None else None,
             "midnight_soc": round(self._midnight_soc, 1) if self._midnight_soc is not None else None,
@@ -6858,11 +6885,36 @@ class EmsConversionLossesTodaySensor(RestoreSensor, SensorEntity):
         restored_date = _resolve_restored_reset_date(last_state, now)
         self._last_reset_day = restored_date
         if last_state and last_state.attributes:
+            attrs = last_state.attributes
             if restored_date == today_str:
-                restored_midnight = _safe_float(last_state.attributes.get("midnight_soc"))
-                if restored_midnight is not None and restored_midnight < 90.0:
+                restored_midnight = _safe_float(attrs.get("midnight_soc"))
+                if (
+                    restored_midnight is not None
+                    and math.isfinite(restored_midnight)
+                    and 0.0 <= restored_midnight <= 100.0
+                ):
                     self._midnight_soc = restored_midnight
-            self._rte_pct = float(_safe_float(last_state.attributes.get("round_trip_efficiency_pct"), 90.0) or 90.0)
+                sc = _safe_float(attrs.get("stale_charge_baseline_kwh"))
+                if sc is not None and math.isfinite(sc) and sc > 0.1:
+                    self._stale_charge_baseline = sc
+                sd = _safe_float(attrs.get("stale_discharge_baseline_kwh"))
+                if sd is not None and math.isfinite(sd) and sd > 0.1:
+                    self._stale_discharge_baseline = sd
+            elif now.hour == 0 and now.minute <= 15:
+                # Restarted right after midnight before inverter may have reset daily counters.
+                prev_c = _safe_float(attrs.get("battery_charge_today_kwh")) or 0.0
+                prev_sc = _safe_float(attrs.get("stale_charge_baseline_kwh")) or 0.0
+                raw_prev_c = prev_c + prev_sc
+                if math.isfinite(raw_prev_c) and raw_prev_c > 0.1:
+                    self._stale_charge_baseline = raw_prev_c
+                prev_d = _safe_float(attrs.get("battery_discharge_today_kwh")) or 0.0
+                prev_sd = _safe_float(attrs.get("stale_discharge_baseline_kwh")) or 0.0
+                raw_prev_d = prev_d + prev_sd
+                if math.isfinite(raw_prev_d) and raw_prev_d > 0.1:
+                    self._stale_discharge_baseline = raw_prev_d
+            restored_rte = _safe_float(attrs.get("round_trip_efficiency_pct"), 86.5)
+            if restored_rte is not None and math.isfinite(restored_rte):
+                self._rte_pct = round(max(50.0, min(99.0, float(restored_rte))), 1)
 
         watch_entities = [e for e in [
             self._bat_soc_entity_id,
@@ -6893,25 +6945,73 @@ class EmsConversionLossesTodaySensor(RestoreSensor, SensorEntity):
         now_date = now.strftime("%Y-%m-%d")
         if now_date == self._last_reset_day:
             return
-        # Commit yesterday's completed stats to weekly history before reset
-        if getattr(self, "_weekly_sensor", None) is not None:
+        prev_charge = self._charge_today_kwh
+        prev_discharge = self._discharge_today_kwh
+        prev_raw_bat = self._raw_battery_losses_kwh
+        prev_inv = self._inverter_losses_kwh
+        prev_total = self._total_losses_kwh
+        prev_stored_valid = self._stored_delta_valid
+
+        # Commit yesterday's completed stats to weekly history before reset.
+        # record_day() is idempotent by date, so keeping _last_reset_day update
+        # after it prevents both duplicate overwrite and crash-window day loss.
+        if getattr(self, "_weekly_sensor", None) is not None and (prev_charge > 0.0 or prev_discharge > 0.0):
             try:
-                yesterday_dt = now - timedelta(days=1)
-                yesterday_str = yesterday_dt.strftime("%Y-%m-%d")
-                throughput = self._charge_today_kwh + self._discharge_today_kwh
-                effective_input = max(self._charge_today_kwh, throughput * 0.5)
-                self._weekly_sensor.record_day(yesterday_str, effective_input, self._total_losses_kwh)
+                record_date = None
+                if isinstance(self._last_reset_day, str) and len(self._last_reset_day) == 10:
+                    try:
+                        parsed_last = date.fromisoformat(self._last_reset_day)
+                        if (now.date() - parsed_last).days == 1:
+                            record_date = self._last_reset_day
+                    except ValueError:
+                        record_date = None
+                if record_date is not None:
+                    effective_input = max(prev_charge, prev_discharge)
+                    self._weekly_sensor.record_day(
+                        record_date,
+                        effective_input,
+                        prev_total,
+                        charge_kwh=prev_charge,
+                        discharge_kwh=prev_discharge,
+                        raw_battery_losses_kwh=prev_raw_bat if prev_stored_valid else None,
+                        inverter_losses_kwh=prev_inv,
+                    )
             except Exception as err:
                 _LOGGER.warning("Failed to record daily stats to weekly loss sensor: %s", err)
 
         self._last_reset_day = now_date
+        # Preserve yesterday's raw sensor readings ONLY near midnight so late daytime
+        # restarts never subtract today's accumulated morning charge/discharge.
+        if now.hour == 0 and now.minute <= 15:
+            raw_c_now = self._get_float(self._charge_sensor_id)
+            if raw_c_now is not None and raw_c_now > 0.1:
+                self._stale_charge_baseline = max(0.0, raw_c_now)
+            else:
+                self._stale_charge_baseline = None
+            raw_d_now = self._get_float(self._discharge_sensor_id)
+            if raw_d_now is not None and raw_d_now > 0.1:
+                self._stale_discharge_baseline = max(0.0, raw_d_now)
+            else:
+                self._stale_discharge_baseline = None
+        else:
+            self._stale_charge_baseline = None
+            self._stale_discharge_baseline = None
         if now.hour == 0 and now.minute <= 5:
             soc = self._get_float(self._bat_soc_entity_id)
-            if soc is not None:
+            if soc is not None and 0.0 <= soc <= 100.0:
                 self._midnight_soc = soc
+            else:
+                self._midnight_soc = None
         else:
             # Restarted later in the day: let _calculate_losses() infer midnight SOC via net_kwh
             self._midnight_soc = None
+        self._charge_today_kwh = 0.0
+        self._discharge_today_kwh = 0.0
+        self._raw_battery_losses_kwh = 0.0
+        self._battery_losses_kwh = 0.0
+        self._inverter_losses_kwh = 0.0
+        self._total_losses_kwh = 0.0
+        self._stored_delta_valid = False
         self._calculate_losses()
         self.async_write_ha_state()
         self._notify_children()
@@ -6926,12 +7026,28 @@ class EmsConversionLossesTodaySensor(RestoreSensor, SensorEntity):
         if not eid:
             return None
         st = self.hass.states.get(eid)
-        if st and st.state not in ("unknown", "unavailable"):
+        if st and st.state not in (None, "unknown", "unavailable"):
             try:
-                return float(st.state)
+                val = float(st.state)
+                if math.isfinite(val):
+                    return val
+                return None
             except (ValueError, TypeError):
                 return None
         return None
+
+    def _apply_stale_counter_filter(self, raw_val: float | None, attr_name: str) -> float:
+        """Subtract yesterday's un-reset counter baseline until the counter genuinely drops."""
+        baseline = getattr(self, attr_name)
+        if raw_val is None:
+            return 0.0
+        val = max(0.0, raw_val)
+        if baseline is not None:
+            if val <= 0.5 or val < baseline * 0.5:
+                setattr(self, attr_name, None)
+                return val
+            return max(0.0, val - baseline)
+        return val
 
     def _calculate_losses(self) -> None:
         now = dt_util.now()
@@ -6940,13 +7056,16 @@ class EmsConversionLossesTodaySensor(RestoreSensor, SensorEntity):
             return
 
         soc = self._get_float(self._bat_soc_entity_id)
+        if soc is not None and not (0.0 <= soc <= 100.0):
+            soc = None
+
         cap = None
         if self._bat_capacity_entity_id and self.hass:
             cap_state = self.hass.states.get(self._bat_capacity_entity_id)
             if cap_state and cap_state.state not in (None, "unknown", "unavailable"):
                 try:
                     raw_cap = float(cap_state.state)
-                    if raw_cap > 0.0:
+                    if math.isfinite(raw_cap) and raw_cap > 0.0:
                         unit = str(cap_state.attributes.get("unit_of_measurement") or "").strip().lower()
                         if unit == "wh" or raw_cap > 100.0:
                             raw_cap /= 1000.0
@@ -6954,36 +7073,42 @@ class EmsConversionLossesTodaySensor(RestoreSensor, SensorEntity):
                 except (ValueError, TypeError):
                     pass
         if cap is None:
-            cap = float(self._fallback_capacity)
+            fb_cap = _safe_float(self._fallback_capacity)
+            if fb_cap is not None and math.isfinite(fb_cap) and fb_cap > 0.0:
+                cap = float(fb_cap)
 
-        self._charge_today_kwh = self._get_float(self._charge_sensor_id) or 0.0
-        self._discharge_today_kwh = self._get_float(self._discharge_sensor_id) or 0.0
+        raw_charge = self._get_float(self._charge_sensor_id)
+        raw_discharge = self._get_float(self._discharge_sensor_id)
+        self._charge_today_kwh = self._apply_stale_counter_filter(raw_charge, "_stale_charge_baseline")
+        self._discharge_today_kwh = self._apply_stale_counter_filter(raw_discharge, "_stale_discharge_baseline")
         raw_inv_standby = self._get_float(self._inverter_losses_sensor_id)
-        self._inverter_standby_losses_kwh = raw_inv_standby
+        self._inverter_standby_losses_kwh = max(0.0, raw_inv_standby) if raw_inv_standby is not None else None
 
         # GUARD CLAUSE: If charge and discharge sensors are not configured,
         # never calculate conversion losses!
         if not self._charge_sensor_id or not self._discharge_sensor_id:
             self._total_losses_kwh = 0.0
             self._battery_losses_kwh = 0.0
+            self._raw_battery_losses_kwh = 0.0
             self._inverter_losses_kwh = 0.0
+            self._stored_delta_valid = False
             self._cost_loss_pln = 0.0
             return
 
         self._current_soc = soc
 
         # Current remaining energy in battery (kWh)
-        if soc is not None and cap > 0.0:
+        if soc is not None and cap is not None and cap > 0.0:
             self._current_energy_kwh = (soc / 100.0) * cap
         else:
             self._current_energy_kwh = 0.0
 
-        # Midnight SOC determination
-        if self._midnight_soc is None or (self._midnight_soc >= 90.0 and self._charge_today_kwh > 5.0):
-            if cap > 0.0 and soc is not None:
+        # Midnight SOC determination (trust valid restored/captured midnight_soc of any value)
+        if self._midnight_soc is None:
+            if cap is not None and cap > 0.0 and soc is not None:
                 net_kwh = self._charge_today_kwh - self._discharge_today_kwh
                 inferred = soc - (net_kwh / cap) * 100.0
-                if 5.0 <= inferred <= 90.0:
+                if math.isfinite(inferred) and 0.0 <= inferred <= 100.0:
                     self._midnight_soc = inferred
                 else:
                     self._midnight_soc = float(self._fallback_min_soc)
@@ -6991,64 +7116,89 @@ class EmsConversionLossesTodaySensor(RestoreSensor, SensorEntity):
                 self._midnight_soc = float(self._fallback_min_soc)
 
         # Midnight energy in battery (kWh)
-        if self._midnight_soc is not None and cap > 0.0:
+        if self._midnight_soc is not None and cap is not None and cap > 0.0:
             self._midnight_energy_kwh = (self._midnight_soc / 100.0) * cap
         else:
-            self._midnight_energy_kwh = (self._fallback_min_soc / 100.0) * cap
+            self._midnight_energy_kwh = 0.0
+
+        throughput_kwh = self._charge_today_kwh + self._discharge_today_kwh
+        # 1. Guaranteed dynamic internal resistance loss (I^2*R) ~2.5% of throughput
+        min_bat_loss = throughput_kwh * 0.025
 
         # Net change in stored battery energy over today (kWh)
-        self._stored_delta_kwh = self._current_energy_kwh - self._midnight_energy_kwh
-
-        # Physical battery cell loss:
-        # 1. Guaranteed dynamic internal resistance loss (I^2*R) ~2.5% of throughput
-        min_bat_loss = (self._charge_today_kwh + self._discharge_today_kwh) * 0.025
-        # 2. Integral energy balance: Energy in - Energy out - Change in stored energy
-        raw_bat_loss = self._charge_today_kwh - self._discharge_today_kwh - self._stored_delta_kwh
-        self._raw_battery_losses_kwh = raw_bat_loss
-        # Combined: never drop below physical cell resistance loss due to BMS quantization jitter
-        self._battery_losses_kwh = max(min_bat_loss, raw_bat_loss)
+        if soc is not None and cap is not None and cap > 0.0 and self._midnight_soc is not None:
+            self._stored_delta_kwh = self._current_energy_kwh - self._midnight_energy_kwh
+            # 2. Integral energy balance: Energy in - Energy out - Change in stored energy
+            raw_bat_loss = self._charge_today_kwh - self._discharge_today_kwh - self._stored_delta_kwh
+            if math.isfinite(raw_bat_loss):
+                self._raw_battery_losses_kwh = raw_bat_loss
+                self._stored_delta_valid = True
+                # Daily display clamps against BMS quantization jitter; signed raw_bat_loss is
+                # preserved for rolling 7-day aggregation in EmsWeeklyLossRateSensor.
+                self._battery_losses_kwh = max(min_bat_loss, raw_bat_loss)
+            else:
+                self._raw_battery_losses_kwh = 0.0
+                self._stored_delta_valid = False
+                self._battery_losses_kwh = min_bat_loss
+        else:
+            self._stored_delta_kwh = 0.0
+            self._raw_battery_losses_kwh = 0.0
+            self._stored_delta_valid = False
+            self._battery_losses_kwh = min_bat_loss
 
         # Inverter AC-DC-AC dynamic conversion loss:
         # 4.0% loss per conversion during power transfer (excludes 24h idle standby consumption)
-        self._inverter_losses_kwh = (self._charge_today_kwh + self._discharge_today_kwh) * 0.04
+        self._inverter_losses_kwh = throughput_kwh * 0.04
 
         self._total_losses_kwh = self._battery_losses_kwh + self._inverter_losses_kwh
 
-        throughput_kwh = self._charge_today_kwh + self._discharge_today_kwh
-        effective_base_kwh = max(0.5, throughput_kwh * 0.5)
+        # Use max(charge, discharge) as the equivalent cycled energy denominator so neither
+        # charge-only mornings nor discharge-only days halve the denominator.
+        cycle_base_kwh = max(0.5, self._charge_today_kwh, self._discharge_today_kwh)
+        self._partial_cycle = (self._charge_today_kwh < 1.0 or self._discharge_today_kwh < 1.0)
 
-        if self._price_buy_fixed is not None:
-            buy_price = float(self._price_buy_fixed)
+        fixed_buy = _safe_float(self._price_buy_fixed)
+        if fixed_buy is not None and math.isfinite(fixed_buy):
+            buy_price = fixed_buy
         else:
             sensor_buy = self._get_float(self._price_buy_sensor_id) if self._price_buy_sensor_id else None
             buy_price = sensor_buy if sensor_buy is not None else 0.85
         self._cost_loss_pln = round(self._total_losses_kwh * buy_price, 2)
 
-        # Fallback RTE from weekly rolling sensor or domain data to avoid morning startup spikes
-        fallback_rte = 90.0
+        # Fallback RTE from weekly rolling sensor -> domain bus -> default 86.5%
+        fallback_rte: float | None = None
         weekly_sensor = getattr(self, "_weekly_sensor", None)
-        if weekly_sensor and getattr(weekly_sensor, "_weekly_rte_pct", None):
-            fallback_rte = weekly_sensor._weekly_rte_pct
-        elif self.hass and DOMAIN in self.hass.data:
-            domain_rte = self.hass.data[DOMAIN].get("weekly_round_trip_efficiency")
-            if domain_rte and domain_rte > 0:
+        if weekly_sensor is not None:
+            ws_rte = _safe_float(getattr(weekly_sensor, "_weekly_rte_pct", None))
+            if ws_rte is not None and math.isfinite(ws_rte) and 50.0 <= ws_rte <= 99.0:
+                fallback_rte = ws_rte
+        if fallback_rte is None and self.hass:
+            domain_rte = _safe_float((self.hass.data.get(DOMAIN) or {}).get("weekly_round_trip_efficiency"))
+            if domain_rte is not None and math.isfinite(domain_rte) and 0.50 <= domain_rte <= 0.99:
                 fallback_rte = round(domain_rte * 100.0, 1)
+        if fallback_rte is None:
+            fallback_rte = 86.5
 
-        # Require at least 1.0 kWh throughput before calculating dynamic percentage losses.
-        # Eliminates morning dip artifacts caused by dividing night discharge losses by tenths of kWh charge.
         if throughput_kwh >= 1.0:
             self._battery_losses_pct = round(
-                max(0.0, min(100.0, (self._battery_losses_kwh / effective_base_kwh) * 100.0)), 1
+                max(0.0, min(100.0, (self._battery_losses_kwh / cycle_base_kwh) * 100.0)), 1
             )
             self._inverter_losses_pct = round(
-                max(0.0, min(100.0, (self._inverter_losses_kwh / effective_base_kwh) * 100.0)), 1
+                max(0.0, min(100.0, (self._inverter_losses_kwh / cycle_base_kwh) * 100.0)), 1
             )
             self._total_losses_pct = round(self._battery_losses_pct + self._inverter_losses_pct, 1)
-            self._rte_pct = round(max(50.0, min(100.0, 100.0 - self._total_losses_pct)), 1)
+            self._daily_loss_estimate_pct = self._total_losses_pct
+            if self._partial_cycle:
+                # Avoid presenting one-way half-cycle residuals (e.g. LFP charge-voltage offset)
+                # as a full round-trip efficiency.
+                self._rte_pct = round(fallback_rte, 1)
+            else:
+                self._rte_pct = round(max(50.0, min(99.0, 100.0 - self._total_losses_pct)), 1)
         else:
             self._battery_losses_pct = 0.0
             self._inverter_losses_pct = 0.0
             self._total_losses_pct = 0.0
+            self._daily_loss_estimate_pct = 0.0
             self._rte_pct = round(fallback_rte, 1)
 
 
@@ -7086,6 +7236,25 @@ class EmsRoundTripEfficiencySensor(SensorEntity):
     @property
     def native_value(self) -> float:
         return self._parent._rte_pct
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        p = self._parent
+        throughput = p._charge_today_kwh + p._discharge_today_kwh
+        is_fallback = throughput < 1.0 or p._partial_cycle
+        return {
+            "source": "weekly_fallback" if is_fallback else "daily_cycle",
+            "measurement_boundary": "ac_to_ac_modeled",
+            "partial_cycle": p._partial_cycle,
+            "daily_loss_estimate_pct": p._daily_loss_estimate_pct,
+            "battery_losses_pct": p._battery_losses_pct,
+            "inverter_ac_losses_pct": p._inverter_losses_pct,
+            "charge_today_kwh": round(p._charge_today_kwh, 3),
+            "discharge_today_kwh": round(p._discharge_today_kwh, 3),
+            "awaiting_counter_reset": (
+                p._stale_charge_baseline is not None or p._stale_discharge_baseline is not None
+            ),
+        }
 
     async def async_added_to_hass(self) -> None:
         self._parent.register_child_listener(self.async_write_ha_state)
@@ -7157,6 +7326,11 @@ class EmsWeeklyLossRateSensor(RestoreSensor, SensorEntity):
         self._weekly_rte_pct: float = 86.5
         self._total_input_7d_kwh: float = 0.0
         self._total_losses_7d_kwh: float = 0.0
+        self._dc_battery_loss_pct_7d: float | None = None
+        self._inverter_loss_pct_7d: float | None = None
+        self._valid_days_count: int = 0
+        self._v2_days_count: int = 0
+        self._warned_outlier_dates: set[str] = set()
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -7174,12 +7348,18 @@ class EmsWeeklyLossRateSensor(RestoreSensor, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        one_way = round(math.sqrt(max(0.5, min(1.0, self._weekly_rte_pct / 100.0))) * 100.0, 1)
+        one_way = round(math.sqrt(max(0.5, min(0.99, self._weekly_rte_pct / 100.0))) * 100.0, 1)
         return {
+            "schema_version": 2,
+            "measurement_boundary": "ac_to_ac_modeled",
             "weekly_efficiency_pct": self._weekly_rte_pct,
             "weekly_charge_efficiency_pct": one_way,
             "weekly_discharge_efficiency_pct": one_way,
+            "dc_battery_loss_pct_7d": self._dc_battery_loss_pct_7d,
+            "inverter_loss_pct_7d": self._inverter_loss_pct_7d,
             "history_days_count": len(self._history_7d),
+            "valid_days_count": self._valid_days_count,
+            "v2_days_count": self._v2_days_count,
             "total_input_7d_kwh": round(self._total_input_7d_kwh, 3),
             "total_losses_7d_kwh": round(self._total_losses_7d_kwh, 3),
             "daily_history": self._history_7d,
@@ -7187,11 +7367,21 @@ class EmsWeeklyLossRateSensor(RestoreSensor, SensorEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        last_state = await self.async_get_last_state()
-        if last_state and last_state.attributes:
-            hist = last_state.attributes.get("daily_history")
-            if isinstance(hist, list):
-                self._history_7d = [d for d in hist if isinstance(d, dict)][:7]
+        try:
+            last_state = await self.async_get_last_state()
+            if last_state and last_state.attributes:
+                hist = last_state.attributes.get("daily_history")
+                if isinstance(hist, list):
+                    dedup: dict[str, dict[str, Any]] = {}
+                    for d in hist:
+                        if isinstance(d, dict) and isinstance(d.get("date"), str) and d.get("date"):
+                            dedup[d["date"]] = d
+                    cleaned = [dedup[k] for k in sorted(dedup.keys())]
+                    self._history_7d = cleaned[-7:]
+                self._recalculate_weekly()
+        except Exception as err:
+            _LOGGER.warning("Failed to restore battery efficiency history: %s", err)
+            self._history_7d = []
             self._recalculate_weekly()
 
         self._conversion_sensor.register_child_listener(self._handle_parent_update)
@@ -7207,81 +7397,257 @@ class EmsWeeklyLossRateSensor(RestoreSensor, SensorEntity):
         """Clear all daily history or remove a specific date."""
         if target_date:
             self._history_7d = [d for d in self._history_7d if d.get("date") != target_date]
+            self._warned_outlier_dates.discard(target_date)
         else:
             self._history_7d = []
+            self._warned_outlier_dates.clear()
         self._recalculate_weekly()
         self._publish_to_domain()
         self.async_write_ha_state()
 
-    def record_day(self, date_str: str, input_kwh: float, losses_kwh: float) -> None:
-        """Called by conversion sensor at midnight with completed day results."""
-        if input_kwh < 1.0:
+    def _warn_outlier_once(self, date_str: str | None, msg: str, *args) -> None:
+        key = str(date_str or "")
+        if key in self._warned_outlier_dates:
+            return
+        self._warned_outlier_dates.add(key)
+        _LOGGER.warning(msg, *args)
+
+    def record_day(
+        self,
+        date_str: str,
+        input_kwh: float,
+        losses_kwh: float,
+        *,
+        charge_kwh: float | None = None,
+        discharge_kwh: float | None = None,
+        raw_battery_losses_kwh: float | None = None,
+        inverter_losses_kwh: float | None = None,
+    ) -> None:
+        """Called by conversion sensor at midnight with completed day results (idempotent per date)."""
+        if not isinstance(date_str, str) or not date_str:
+            return
+        # Idempotency: never overwrite an already-committed date on duplicate midnight triggers.
+        if any(d.get("date") == date_str for d in self._history_7d):
             return
 
-        loss_pct = round((losses_kwh / input_kwh) * 100.0, 1) if input_kwh > 0 else 0.0
-        self._history_7d = [d for d in self._history_7d if d.get("date") != date_str]
-        self._history_7d.append({
-            "date": date_str,
-            "input_kwh": round(input_kwh, 3),
-            "losses_kwh": round(losses_kwh, 3),
-            "loss_pct": loss_pct,
-        })
+        has_v2 = False
+        if (
+            charge_kwh is not None
+            and discharge_kwh is not None
+            and raw_battery_losses_kwh is not None
+            and inverter_losses_kwh is not None
+        ):
+            try:
+                v2_vals = [
+                    float(v)
+                    for v in (charge_kwh, discharge_kwh, raw_battery_losses_kwh, inverter_losses_kwh, losses_kwh)
+                ]
+                has_v2 = all(math.isfinite(v) for v in v2_vals)
+            except (ValueError, TypeError):
+                return
+        if has_v2:
+            c_val = max(0.0, float(charge_kwh))
+            d_val = max(0.0, float(discharge_kwh))
+            day_base = max(c_val, d_val)
+            if day_base < 1.0:
+                return
+            loss_val = max(0.0, float(losses_kwh))
+            raw_bat_val = float(raw_battery_losses_kwh)
+            inv_val = max(0.0, float(inverter_losses_kwh))
+            loss_pct = round((loss_val / day_base) * 100.0, 1)
+            self._history_7d.append({
+                "schema_version": 2,
+                "date": date_str,
+                "input_kwh": round(day_base, 3),
+                "losses_kwh": round(loss_val, 3),
+                "loss_pct": loss_pct,
+                "charge_kwh": round(c_val, 3),
+                "discharge_kwh": round(d_val, 3),
+                "raw_battery_losses_kwh": round(raw_bat_val, 3),
+                "inverter_losses_kwh": round(inv_val, 3),
+            })
+        else:
+            try:
+                inp_val = float(input_kwh)
+                loss_val = float(losses_kwh)
+            except (ValueError, TypeError):
+                return
+            if not (math.isfinite(inp_val) and math.isfinite(loss_val)):
+                return
+            if inp_val < 1.0:
+                return
+            loss_pct = round((loss_val / inp_val) * 100.0, 1)
+            self._history_7d.append({
+                "date": date_str,
+                "input_kwh": round(inp_val, 3),
+                "losses_kwh": round(loss_val, 3),
+                "loss_pct": loss_pct,
+            })
+
+        self._history_7d.sort(key=lambda d: str(d.get("date", "")))
         if len(self._history_7d) > 7:
             self._history_7d = self._history_7d[-7:]
+        active_dates = {str(d.get("date", "")) for d in self._history_7d}
+        self._warned_outlier_dates.intersection_update(active_dates)
         self._recalculate_weekly()
         self._publish_to_domain()
 
     def _recalculate_weekly(self) -> None:
         MAX_PLAUSIBLE_LOSS_PCT = 25.0
+        MAX_RAW_BAT_DELTA_RATIO = 0.25
+        MIN_RAW_BAT_DELTA_ABS = 3.0
+
+        active_dates = {str(d.get("date", "")) for d in self._history_7d}
+        self._warned_outlier_dates.intersection_update(active_dates)
+
         if not self._history_7d:
-            if getattr(self._conversion_sensor, "_total_losses_pct", 0.0) > 0.0:
-                self._weekly_loss_pct = self._conversion_sensor._total_losses_pct
+            parent_partial = bool(getattr(self._conversion_sensor, "_partial_cycle", True))
+            parent_loss = _safe_float(getattr(self._conversion_sensor, "_total_losses_pct", 0.0), 0.0)
+            if (
+                not parent_partial
+                and parent_loss is not None
+                and math.isfinite(parent_loss)
+                and 1.0 <= parent_loss <= MAX_PLAUSIBLE_LOSS_PCT
+            ):
+                self._weekly_loss_pct = round(parent_loss, 1)
             else:
                 self._weekly_loss_pct = 13.5
-            self._weekly_rte_pct = round(max(50.0, min(100.0, 100.0 - self._weekly_loss_pct)), 1)
+            self._weekly_rte_pct = round(max(50.0, min(99.0, 100.0 - self._weekly_loss_pct)), 1)
             self._total_input_7d_kwh = 0.0
             self._total_losses_7d_kwh = 0.0
+            self._dc_battery_loss_pct_7d = None
+            self._inverter_loss_pct_7d = None
+            self._valid_days_count = 0
+            self._v2_days_count = 0
             return
 
-        valid_days = []
-        for d in self._history_7d:
-            inp = float(_safe_float(d.get("input_kwh"), 0.0) or 0.0)
-            loss = float(_safe_float(d.get("loss_pct"), 0.0) or 0.0)
-            if inp < 1.0:
-                continue
-            if loss > MAX_PLAUSIBLE_LOSS_PCT or loss < 0.0:
-                _LOGGER.warning(
-                    "EMS: Discarded battery efficiency outlier on %s: loss_pct=%.1f%% (> %.1f%%)",
-                    d.get("date"),
-                    loss,
-                    MAX_PLAUSIBLE_LOSS_PCT,
-                )
-                continue
-            valid_days.append(d)
+        v1_input = 0.0
+        v1_losses = 0.0
+        v2_charge = 0.0
+        v2_discharge = 0.0
+        v2_raw_bat = 0.0
+        v2_inv = 0.0
+        valid_count = 0
+        v2_count = 0
 
-        if not valid_days:
+        for d in self._history_7d:
+            date_str = d.get("date")
+            if d.get("schema_version") == 2:
+                c_val = _safe_float(d.get("charge_kwh"))
+                d_val = _safe_float(d.get("discharge_kwh"))
+                raw_bat = _safe_float(d.get("raw_battery_losses_kwh"))
+                inv_val = _safe_float(d.get("inverter_losses_kwh"))
+                if (
+                    c_val is None or d_val is None or raw_bat is None or inv_val is None
+                    or not all(math.isfinite(v) for v in (c_val, d_val, raw_bat, inv_val))
+                ):
+                    self._warn_outlier_once(
+                        date_str,
+                        "EMS: Discarded invalid v2 battery efficiency entry on %s",
+                        date_str,
+                    )
+                    continue
+                c_val = max(0.0, c_val)
+                d_val = max(0.0, d_val)
+                inv_val = max(0.0, inv_val)
+                day_base = max(c_val, d_val)
+                if day_base < 1.0:
+                    continue
+                raw_limit = max(MIN_RAW_BAT_DELTA_ABS, MAX_RAW_BAT_DELTA_RATIO * day_base)
+                eff_day_loss_pct = ((max(0.0, raw_bat) + inv_val) / day_base) * 100.0
+                if abs(raw_bat) > raw_limit or eff_day_loss_pct > MAX_PLAUSIBLE_LOSS_PCT:
+                    self._warn_outlier_once(
+                        date_str,
+                        "EMS: Discarded battery efficiency outlier on %s: raw_bat=%.3f kWh, loss_pct=%.1f%% (> %.1f%%)",
+                        date_str,
+                        raw_bat,
+                        eff_day_loss_pct,
+                        MAX_PLAUSIBLE_LOSS_PCT,
+                    )
+                    continue
+                v2_charge += c_val
+                v2_discharge += d_val
+                v2_raw_bat += raw_bat
+                v2_inv += inv_val
+                valid_count += 1
+                v2_count += 1
+            else:
+                inp = _safe_float(d.get("input_kwh"))
+                losses = _safe_float(d.get("losses_kwh"))
+                loss_pct = _safe_float(d.get("loss_pct"))
+                if (
+                    inp is None or losses is None
+                    or not math.isfinite(inp) or not math.isfinite(losses)
+                ):
+                    continue
+                if inp < 1.0:
+                    continue
+                computed_pct = (losses / inp) * 100.0
+                check_pct = loss_pct if (loss_pct is not None and math.isfinite(loss_pct)) else computed_pct
+                if (
+                    check_pct > MAX_PLAUSIBLE_LOSS_PCT
+                    or check_pct < 0.0
+                    or computed_pct > MAX_PLAUSIBLE_LOSS_PCT
+                    or computed_pct < 0.0
+                ):
+                    self._warn_outlier_once(
+                        date_str,
+                        "EMS: Discarded battery efficiency outlier on %s: loss_pct=%.1f%% (> %.1f%%)",
+                        date_str,
+                        max(check_pct, computed_pct),
+                        MAX_PLAUSIBLE_LOSS_PCT,
+                    )
+                    continue
+                v1_input += inp
+                v1_losses += losses
+                valid_count += 1
+
+        self._valid_days_count = valid_count
+        self._v2_days_count = v2_count
+
+        if valid_count == 0:
             self._weekly_loss_pct = 13.5
             self._weekly_rte_pct = 86.5
+            self._total_input_7d_kwh = 0.0
+            self._total_losses_7d_kwh = 0.0
+            self._dc_battery_loss_pct_7d = None
+            self._inverter_loss_pct_7d = None
             return
 
-        sum_in = sum(float(_safe_float(d.get("input_kwh"), 0.0) or 0.0) for d in valid_days)
-        sum_loss = sum(float(_safe_float(d.get("losses_kwh"), 0.0) or 0.0) for d in valid_days)
+        v2_throughput = v2_charge + v2_discharge
+        v2_input = max(v2_charge, v2_discharge)
+        # Apply the physical cell-resistance floor ONCE across the signed 7-day aggregate
+        # so charge-day voltage offsets cancel against discharge-day recoveries.
+        v2_bat_loss = max(v2_throughput * 0.025, v2_raw_bat) if v2_throughput > 0.0 else 0.0
+        v2_losses = v2_bat_loss + v2_inv
+
+        if v2_input >= 1.0:
+            self._dc_battery_loss_pct_7d = round((v2_bat_loss / v2_input) * 100.0, 1)
+            self._inverter_loss_pct_7d = round((v2_inv / v2_input) * 100.0, 1)
+        else:
+            self._dc_battery_loss_pct_7d = None
+            self._inverter_loss_pct_7d = None
+
+        sum_in = v1_input + v2_input
+        sum_loss = v1_losses + v2_losses
         self._total_input_7d_kwh = sum_in
         self._total_losses_7d_kwh = sum_loss
 
-        if sum_in >= 1.0:
+        if sum_in >= 1.0 and math.isfinite(sum_in) and math.isfinite(sum_loss):
             weighted_loss = (sum_loss / sum_in) * 100.0
-            self._weekly_loss_pct = round(max(0.0, min(100.0, weighted_loss)), 1)
-            self._weekly_rte_pct = round(max(50.0, min(100.0, 100.0 - self._weekly_loss_pct)), 1)
+            self._weekly_loss_pct = round(max(1.0, min(50.0, weighted_loss)), 1)
+            self._weekly_rte_pct = round(max(50.0, min(99.0, 100.0 - self._weekly_loss_pct)), 1)
         else:
             self._weekly_loss_pct = 13.5
             self._weekly_rte_pct = 86.5
 
     def _publish_to_domain(self) -> None:
         if self.hass and DOMAIN in self.hass.data:
-            self.hass.data[DOMAIN]["weekly_loss_rate_pct"] = self._weekly_loss_pct
-            self.hass.data[DOMAIN]["weekly_round_trip_efficiency"] = self._weekly_rte_pct / 100.0
-            one_way = round(math.sqrt(max(0.5, min(1.0, self._weekly_rte_pct / 100.0))), 4)
+            safe_loss = max(1.0, min(50.0, float(self._weekly_loss_pct))) if math.isfinite(self._weekly_loss_pct) else 13.5
+            safe_rte = max(50.0, min(99.0, float(self._weekly_rte_pct))) if math.isfinite(self._weekly_rte_pct) else 86.5
+            self.hass.data[DOMAIN]["weekly_loss_rate_pct"] = safe_loss
+            self.hass.data[DOMAIN]["weekly_round_trip_efficiency"] = safe_rte / 100.0
+            one_way = round(math.sqrt(safe_rte / 100.0), 4)
             self.hass.data[DOMAIN]["weekly_charge_efficiency"] = one_way
             self.hass.data[DOMAIN]["weekly_discharge_efficiency"] = one_way
 

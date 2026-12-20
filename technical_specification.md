@@ -130,6 +130,27 @@ To track and report load energy consumption dynamically, the integration provide
   - Implements `RestoreSensor` to preserve accumulated day energy and 7-day history across Home Assistant restarts.
   - Automatically archives completed daily total to `history_7_days` and resets today's accumulator at 00:00:00 midnight.
 
+### EmsConversionLossesTodaySensor (`sensor.ems_conversion_losses_today`)
+
+- Conversion base is now `cycle_base_kwh = max(0.5, charge_today, discharge_today)` instead of `throughput * 0.5`; this removes the previous 2× skew observed during morning/charge and discharge hours.
+- `partial_cycle` flag is set when `charge_today < 1.0 or discharge_today < 1.0`. In an incomplete cycle `round_trip_efficiency_pct` falls back to the weekly value.
+- Attributes: `partial_cycle`, `daily_loss_estimate_pct`, `raw_battery_losses_today_kwh`, `stored_delta_valid`, `awaiting_counter_reset`.
+- Per-sensor baselines are kept independently to protect against stale inverter daily counters in the `00:00..00:15` window; a baseline resets when `val <= 0.5` or `val < baseline * 0.5`.
+- Any valid `midnight_soc` within `[0, 100]` for the current date is restored (the former `< 90.0` threshold has been removed).
+- `_get_float` rejects `NaN`/`Inf`; when capacity or SoC is invalid no fictitious `raw_bat_loss` is computed.
+
+### EmsRoundTripEfficiencySensor (`sensor.ems_battery_round_trip_efficiency`)
+
+- New attributes: `source` (`weekly_fallback` / `daily_cycle`), `measurement_boundary` (`ac_to_ac_modeled`), `partial_cycle`, `daily_loss_estimate_pct`, `battery_losses_pct`, `inverter_ac_losses_pct`, `charge_today_kwh`, `discharge_today_kwh`, `awaiting_counter_reset`.
+
+### EmsWeeklyLossRateSensor (`sensor.ems_battery_weekly_loss_rate`)
+
+- Storage upgraded to `schema_version: 2` with `measurement_boundary: ac_to_ac_modeled`; stores `charge_kwh`, `discharge_kwh`, signed `raw_battery_losses_kwh` and `inverter_losses_kwh` (v1 remains readable).
+- Signed 7-day aggregation: the floor `max(v2_throughput * 0.025, v2_raw_bat)` is applied once to the aggregated sum, eliminating Jensen's bias.
+- Outlier days are excluded entirely from both numerator and denominator when `abs(raw_bat) > max(3.0, 0.25 * day_base)` or `eff_day_loss_pct > 25.0` (for v1 entries: `loss_pct` and `losses/inp`); a warning is logged once per date.
+- `record_day()` is idempotent per date; `async_added_to_hass` is wrapped in `try/except`, deduplicates by date, sorts entries and keeps only `[-7:]`.
+- `_safe_weekly_rte()` protects DP/Scheduler consumers from `bool`, `NaN`/`Inf` and non-numeric values and clamps RTE to `[0.50, 0.99]`.
+
 ## 8. Logging Utility (Утилита логирования)
 To provide user-controlled debugging info, the integration implements a conditional logger in `custom_components/ems/utils.py`.
 
