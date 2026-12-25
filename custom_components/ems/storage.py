@@ -54,6 +54,7 @@ class EmsScheduleStorage:
         self.last_full_soc_ts: str | None = None
         self.last_full_soc_value: float | None = None
         self.precharge_min_saving: float = 0.25
+        self.precharge_min_saving_pct: float = 10.0
         self.precharge_target_soc: float = 95.0
         self.price_stats_days: int = 28
         self.last_grid_charge_price: float | None = None
@@ -149,6 +150,7 @@ class EmsScheduleStorage:
             self.cheap_day_precharge_enabled = _init_opt_field("cheap_day_precharge_enabled", bool, False)
             self.limit_export_to_monthly_pv = _init_opt_field("limit_export_to_monthly_pv", bool, False)
             self.precharge_min_saving = _init_opt_field("precharge_min_saving", float, 0.25)
+            self.precharge_min_saving_pct = _init_opt_field("precharge_min_saving_pct", float, 10.0)
             self.precharge_target_soc = _init_opt_field("precharge_target_soc", float, 95.0)
             self.price_stats_days = _init_opt_field("price_stats_days", int, 28)
             self.last_grid_charge_price = None
@@ -234,6 +236,7 @@ class EmsScheduleStorage:
             self.cheap_day_precharge_enabled = _resolve_opt_backed_field("cheap_day_precharge_enabled", bool, False)
             self.limit_export_to_monthly_pv = _resolve_opt_backed_field("limit_export_to_monthly_pv", bool, False)
             self.precharge_min_saving = _resolve_opt_backed_field("precharge_min_saving", float, 0.25)
+            self.precharge_min_saving_pct = _resolve_opt_backed_field("precharge_min_saving_pct", float, 10.0)
             self.precharge_target_soc = _resolve_opt_backed_field("precharge_target_soc", float, 95.0)
             self.price_stats_days = _resolve_opt_backed_field("price_stats_days", int, 28)
             raw_lgc_p = data.get("last_grid_charge_price")
@@ -300,6 +303,7 @@ class EmsScheduleStorage:
                 "cheap_day_precharge_enabled": self.cheap_day_precharge_enabled,
                 "limit_export_to_monthly_pv": self.limit_export_to_monthly_pv,
                 "precharge_min_saving": self.precharge_min_saving,
+                "precharge_min_saving_pct": self.precharge_min_saving_pct,
                 "precharge_target_soc": self.precharge_target_soc,
                 "price_stats_days": self.price_stats_days,
                 "last_grid_charge_price": self.last_grid_charge_price,

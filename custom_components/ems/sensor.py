@@ -83,6 +83,7 @@ from .const import (
     CONF_LIMIT_EXPORT_TO_MONTHLY_PV,
     CONF_CHEAP_DAY_PRECHARGE_ENABLED,
     CONF_PRECHARGE_MIN_SAVING,
+    CONF_PRECHARGE_MIN_SAVING_PCT,
     CONF_PRECHARGE_TARGET_SOC,
     CONF_PRICE_STATS_DAYS,
     CONF_PV_TOTAL_PRODUCTION_SENSOR,
@@ -94,6 +95,7 @@ from .const import (
     DEFAULT_LIMIT_EXPORT_TO_MONTHLY_PV,
     DEFAULT_CHEAP_DAY_PRECHARGE_ENABLED,
     DEFAULT_PRECHARGE_MIN_SAVING,
+    DEFAULT_PRECHARGE_MIN_SAVING_PCT,
     DEFAULT_PRECHARGE_TARGET_SOC,
     DEFAULT_PRICE_STATS_DAYS,
     DEFAULT_MONTHLY_EXPORT_SAFETY_MARGIN_KWH,
@@ -2915,6 +2917,14 @@ class EmsDpSensor(SensorEntity):
                     config.get(CONF_PRECHARGE_MIN_SAVING, DEFAULT_PRECHARGE_MIN_SAVING),
                 ),
             ))
+            precharge_min_saving_pct = float(getattr(
+                storage,
+                "precharge_min_saving_pct",
+                options.get(
+                    CONF_PRECHARGE_MIN_SAVING_PCT,
+                    config.get(CONF_PRECHARGE_MIN_SAVING_PCT, DEFAULT_PRECHARGE_MIN_SAVING_PCT),
+                ),
+            ))
             precharge_target_soc = float(getattr(
                 storage,
                 "precharge_target_soc",
@@ -3017,6 +3027,7 @@ class EmsDpSensor(SensorEntity):
                 monthly_export_remaining_kwh=monthly_export_remaining_kwh,
                 cheap_day_precharge_enabled=cheap_day_precharge_enabled,
                 precharge_min_saving=precharge_min_saving,
+                precharge_min_saving_pct=precharge_min_saving_pct,
                 precharge_target_soc=precharge_target_soc,
                 expected_post_horizon_buy=expected_post_horizon_buy,
                 prior_grid_charge_buy_price=prior_grid_charge_buy_price,
@@ -3050,7 +3061,11 @@ class EmsDpSensor(SensorEntity):
                 "post_horizon_weekdays": [wd_names[w] for w in post_horizon_wds],
                 "precharge_enabled": cheap_day_precharge_enabled,
                 "precharge_min_saving": precharge_min_saving,
+                "precharge_min_saving_pct": precharge_min_saving_pct,
                 "precharge_target_soc": precharge_target_soc,
+                "precharge_threshold_mode": "percent",
+                "historical_baseline_diagnostic_only": True,
+                "applied_to_plan": False,
                 "price_stats_days": price_stats_days,
                 "precharge_max_buy_cost": (
                     round(float(expected_post_horizon_buy) - float(precharge_min_saving), 4)
@@ -3167,6 +3182,7 @@ class EmsDpSensor(SensorEntity):
         monthly_export_remaining_kwh: float = 0.0,
         cheap_day_precharge_enabled: bool = False,
         precharge_min_saving: float = 0.25,
+        precharge_min_saving_pct: float = 10.0,
         precharge_target_soc: float = 95.0,
         expected_post_horizon_buy: float | None = None,
         prior_grid_charge_buy_price: float | None = None,
@@ -3293,25 +3309,21 @@ class EmsDpSensor(SensorEntity):
 
         precharge_target_usable = 0.0
         precharge_max_buy_cost = 0.0
-        if (
-            cheap_day_precharge_enabled
-            and (global_max_buy - global_min_buy) >= 0.05
-            and expected_post_horizon_buy is not None
+        if cheap_day_precharge_enabled and (
+            (global_max_buy - global_min_buy) >= 0.05 or global_min_buy <= 0.0
         ):
-            candidate_max_cost = float(expected_post_horizon_buy) - float(precharge_min_saving)
-            if (global_min_buy / live_eta_charge + cycle_cost) <= candidate_max_cost:
-                tmr_pv_surplus = sum(
-                    max(
-                        0.0,
-                        (pv_tomorrow[h] if h < len(pv_tomorrow) else 0.0)
-                        - (consumption_tomorrow[h] if h < len(consumption_tomorrow) else 0.0),
-                    )
-                    for h in range(24)
+            tmr_pv_surplus = sum(
+                max(
+                    0.0,
+                    (pv_tomorrow[h] if h < len(pv_tomorrow) else 0.0)
+                    - (consumption_tomorrow[h] if h < len(consumption_tomorrow) else 0.0),
                 )
-                raw_target_usable = max(0.0, (precharge_target_soc - base_min_soc) / 100.0 * capacity)
-                precharge_target_usable = min(usable_capacity, max(0.0, raw_target_usable - tmr_pv_surplus))
-                precharge_max_buy_cost = candidate_max_cost
-                terminal_value = max(terminal_value, float(expected_post_horizon_buy) * live_eta_discharge)
+                for h in range(24)
+            )
+            raw_target_usable = max(0.0, (precharge_target_soc - base_min_soc) / 100.0 * capacity)
+            precharge_target_usable = min(usable_capacity, max(0.0, raw_target_usable - tmr_pv_surplus))
+            if precharge_target_usable > 0.0 and min_end_usable > precharge_target_usable:
+                min_end_usable = precharge_target_usable
 
         if tomorrow_is_forecast is None:
             tomorrow_source = self.hass.data.get(DOMAIN, {}).get("tomorrow_prices_source")
@@ -3364,6 +3376,7 @@ class EmsDpSensor(SensorEntity):
             disable_discharge=(max_daily_discharge_kwh == 0.0),
             precharge_target_usable=precharge_target_usable,
             precharge_max_buy_cost=precharge_max_buy_cost,
+            precharge_min_saving_pct=precharge_min_saving_pct,
             prior_grid_charge_buy_price=prior_grid_charge_buy_price,
             preservation_floor_usable=preservation_floor_usable,
         )
@@ -8811,9 +8824,22 @@ class EmsWeekdayPriceBaselineSensor(SensorEntity):
                 )
 
         self._state = round(float(expected_val), 4) if expected_val is not None else None
+        min_saving_pct = float(
+            snap.get(
+                "precharge_min_saving_pct",
+                options.get(
+                    CONF_PRECHARGE_MIN_SAVING_PCT,
+                    config.get(CONF_PRECHARGE_MIN_SAVING_PCT, DEFAULT_PRECHARGE_MIN_SAVING_PCT),
+                ),
+            )
+        )
         self._attrs = {
             "precharge_enabled": enabled,
             "precharge_min_saving": min_saving,
+            "precharge_min_saving_pct": min_saving_pct,
+            "precharge_threshold_mode": "percent",
+            "historical_baseline_diagnostic_only": True,
+            "applied_to_plan": False,
             "precharge_target_soc": target_soc,
             "precharge_max_buy_cost": (
                 round(float(expected_val) - min_saving, 4) if expected_val is not None else None

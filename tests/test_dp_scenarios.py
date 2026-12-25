@@ -3224,6 +3224,226 @@ class TestFixedTariffSupport(unittest.TestCase):
         buf_clamped = compute_charge_buffer_kwh(sample_slots, "2026-12-16", 100.0, 50.0, 0.0, 0.0, 0.05)
         self.assertAlmostEqual(buf_clamped, 5.0, delta=0.01)
 
+    def test_precharge_pct_dec23_24_midnight_rollover_keeps_cheap_charge(self):
+        """Dec 24 05:00 cheap charge (0.324 PLN) stays active after midnight when Dec 25 forecast arrives."""
+        from custom_components.ems.dp_engine import _compute_precharge_cap
+
+        cfg = DPConfig(
+            battery_capacity=27.4,
+            battery_min_soc=12,
+            battery_min_soc_evening=12.0,
+            battery_min_soc_morning=12.0,
+            battery_max_charge_power=12.0,
+            battery_max_discharge_power=12.0,
+            min_sell_price=0.04,
+            min_discharge_price=1.80,
+            min_arbitrage_profit=0.50,
+            eta_charge=0.932,
+            eta_discharge=0.932,
+            precharge_target_usable=27.4 * (1.0 - 0.12),
+            precharge_min_saving_pct=10.0,
+            # No historical post-horizon cap (precharge_max_buy_cost=0.0)
+        )
+        # Simulated Dec 24 05:00..23:00 (observed pattern from incident) + Dec 25 00:00..23:00 forecast
+        dec24_buy = [
+            0.324, 0.347, 0.354, 0.501, 0.713, 0.740, 0.768, 0.782, 0.807,
+            0.848, 0.913, 0.972, 0.972, 0.946, 0.921, 0.929, 0.917, 0.930, 0.904,
+        ]
+        slots = [
+            {
+                "date": "2026-12-24",
+                "hour": 5 + i,
+                "buy_price": p,
+                "sell_price": max(0.0, p - 0.20),
+                "pv_kwh": 0.0,
+                "consumption_kwh": 1.0,
+            }
+            for i, p in enumerate(dec24_buy)
+        ]
+        slots.extend([
+            {
+                "date": "2026-12-25",
+                "hour": h,
+                "buy_price": 0.83 + 0.015 * h,
+                "sell_price": 0.63 + 0.015 * h,
+                "pv_kwh": 0.0,
+                "consumption_kwh": 1.0,
+            }
+            for h in range(24)
+        ])
+
+        # At 05:00 (slot_idx=1), stored cost = 0.324 / (0.932^2) + 0.125 = 0.498; +10% = 0.548.
+        # Expensive hours 09:00..23:00 (15h) + Dec 25 easily qualify.
+        cap = _compute_precharge_cap(
+            buy_price=0.324,
+            usable_energy=0.0,
+            usable_capacity=27.4 * 0.88,
+            cycle_cost=0.125,
+            scaled_slots=slots,
+            slot_idx=1,
+            config=cfg,
+        )
+        self.assertGreater(cap, 15.0)
+
+        chg, _, _, _, _, _ = run_unified_dp(
+            slots=slots,
+            current_usable=0.0,
+            usable_capacity=27.4 * 0.88,
+            cycle_cost=0.125,
+            terminal_value_per_kwh=0.324 + 0.125,
+            min_end_usable=0.0,
+            config=cfg,
+        )
+        chg_05 = next((c for c in chg if c["date"] == "2026-12-24" and c["hour"] == 5), None)
+        self.assertIsNotNone(chg_05)
+        self.assertGreater(chg_05["planned_energy_kwh"], 8.0)
+
+    def test_precharge_pct_two_cycles_not_blocked_by_later_cheaper_slot(self):
+        """A cheaper future slot AFTER an expensive deficit must not block precharge before that deficit."""
+        from custom_components.ems.dp_engine import _compute_precharge_cap
+
+        cfg = DPConfig(
+            battery_capacity=27.0,
+            battery_min_soc=10,
+            battery_max_charge_power=6.0,
+            battery_max_discharge_power=6.0,
+            min_sell_price=0.04,
+            min_discharge_price=2.0,
+            min_arbitrage_profit=0.50,
+            eta_charge=0.95,
+            eta_discharge=0.95,
+            precharge_target_usable=24.0,
+            precharge_min_saving_pct=10.0,
+        )
+        # Slot 0: 0.30 PLN -> Day 1 expensive (12 kWh AC) -> Cheaper slot 0.25 (only 6 kWh cap) -> Day 2 expensive (12 kWh AC)
+        slots = [
+            {"date": "2026-12-24", "hour": 0, "buy_price": 0.30, "sell_price": 0.10, "pv_kwh": 0.0, "consumption_kwh": 0.0},
+            {"date": "2026-12-24", "hour": 1, "buy_price": 1.20, "sell_price": 1.00, "pv_kwh": 0.0, "consumption_kwh": 6.0},
+            {"date": "2026-12-24", "hour": 2, "buy_price": 1.20, "sell_price": 1.00, "pv_kwh": 0.0, "consumption_kwh": 6.0},
+            {"date": "2026-12-24", "hour": 3, "buy_price": 0.25, "sell_price": 0.05, "pv_kwh": 0.0, "consumption_kwh": 0.0},
+            {"date": "2026-12-24", "hour": 4, "buy_price": 1.20, "sell_price": 1.00, "pv_kwh": 0.0, "consumption_kwh": 6.0},
+            {"date": "2026-12-24", "hour": 5, "buy_price": 1.20, "sell_price": 1.00, "pv_kwh": 0.0, "consumption_kwh": 6.0},
+        ]
+        cap = _compute_precharge_cap(
+            buy_price=0.30,
+            usable_energy=0.0,
+            usable_capacity=24.3,
+            cycle_cost=0.10,
+            scaled_slots=slots,
+            slot_idx=1,
+            config=cfg,
+        )
+        # Must cover Day 1 (~12.63 kWh DC) plus uncovered part of Day 2 (~6.63 kWh DC) -> ~19.26 kWh
+        self.assertGreater(cap, 18.0)
+
+    def test_precharge_pct_threshold_zero_and_negative_prices(self):
+        """Percentage saving blocks marginal charge, allows profitable charge, and handles 0/negative prices."""
+        from custom_components.ems.dp_engine import _compute_precharge_cap
+
+        cfg = DPConfig(
+            battery_capacity=20.0,
+            battery_min_soc=10,
+            battery_max_charge_power=6.0,
+            battery_max_discharge_power=6.0,
+            min_sell_price=0.0,
+            min_discharge_price=2.0,
+            min_arbitrage_profit=0.50,
+            eta_charge=0.90,
+            eta_discharge=0.90,
+            precharge_target_usable=18.0,
+            precharge_min_saving_pct=10.0,
+        )
+        # eff_stored_cost at buy=0.81 = 0.81/0.81 + 0.10 = 1.10; +10% = 1.21
+        marginal_slots = [
+            {"date": "2026-12-24", "hour": 0, "buy_price": 0.81, "sell_price": 0.50, "pv_kwh": 0.0, "consumption_kwh": 0.0},
+            {"date": "2026-12-24", "hour": 1, "buy_price": 1.18, "sell_price": 0.90, "pv_kwh": 0.0, "consumption_kwh": 5.0},
+        ]
+        self.assertEqual(
+            _compute_precharge_cap(0.81, 0.0, 18.0, 0.10, marginal_slots, 1, cfg),
+            0.0,
+        )
+        profitable_slots = [
+            {"date": "2026-12-24", "hour": 0, "buy_price": 0.81, "sell_price": 0.50, "pv_kwh": 0.0, "consumption_kwh": 0.0},
+            {"date": "2026-12-24", "hour": 1, "buy_price": 1.25, "sell_price": 0.95, "pv_kwh": 0.0, "consumption_kwh": 5.0},
+        ]
+        self.assertGreater(
+            _compute_precharge_cap(0.81, 0.0, 18.0, 0.10, profitable_slots, 1, cfg),
+            5.0,
+        )
+        # Zero buy price: no ZeroDivisionError, allows covering future positive demand
+        zero_slots = [
+            {"date": "2026-12-24", "hour": 0, "buy_price": 0.0, "sell_price": 0.0, "pv_kwh": 0.0, "consumption_kwh": 0.0},
+            {"date": "2026-12-24", "hour": 1, "buy_price": 0.50, "sell_price": 0.30, "pv_kwh": 0.0, "consumption_kwh": 4.0},
+        ]
+        self.assertGreater(
+            _compute_precharge_cap(0.0, 0.0, 18.0, 0.10, zero_slots, 1, cfg),
+            4.0,
+        )
+        # Negative buy price: no ZeroDivisionError, handles sign correctly
+        neg_slots = [
+            {"date": "2026-12-24", "hour": 0, "buy_price": -0.20, "sell_price": 0.0, "pv_kwh": 0.0, "consumption_kwh": 0.0},
+            {"date": "2026-12-24", "hour": 1, "buy_price": 0.50, "sell_price": 0.30, "pv_kwh": 0.0, "consumption_kwh": 4.0},
+        ]
+        self.assertGreater(
+            _compute_precharge_cap(-0.20, 0.0, 18.0, 0.10, neg_slots, 1, cfg),
+            4.0,
+        )
+
+    def test_precharge_pct_storage_and_number_migration(self):
+        """Legacy precharge_min_saving=0.25 PLN must NOT become 0.25%; number entity keeps id and uses %."""
+        import asyncio
+        import sys
+        import types
+        from unittest.mock import MagicMock, patch
+
+        ha_helpers = types.ModuleType("homeassistant.helpers")
+        ha_storage = types.ModuleType("homeassistant.helpers.storage")
+        ha_storage.Store = MagicMock()
+        ha_entity = types.ModuleType("homeassistant.helpers.entity")
+        ha_entity.DeviceInfo = MagicMock()
+        ha_entity_platform = types.ModuleType("homeassistant.helpers.entity_platform")
+        ha_entity_platform.AddEntitiesCallback = object
+        ha_number = types.ModuleType("homeassistant.components.number")
+        ha_number.NumberEntity = type("NumberEntity", (), {})
+        ha_number.NumberMode = types.SimpleNamespace(BOX="box")
+
+        with patch.dict(
+            sys.modules,
+            {
+                "homeassistant.helpers": ha_helpers,
+                "homeassistant.helpers.storage": ha_storage,
+                "homeassistant.helpers.entity": ha_entity,
+                "homeassistant.helpers.entity_platform": ha_entity_platform,
+                "homeassistant.components.number": ha_number,
+            },
+        ):
+            from custom_components.ems.number import EmsPrechargeMinSavingNumber
+            from custom_components.ems.storage import EmsScheduleStorage
+
+        num = EmsPrechargeMinSavingNumber("entry_1", "EMS", object())
+        self.assertEqual(num.entity_id, "number.ems_precharge_min_saving")
+        self.assertEqual(num._attr_native_unit_of_measurement, "%")
+        self.assertEqual(num._storage_field, "precharge_min_saving_pct")
+        self.assertEqual(num._default_value, 10.0)
+
+        class _FakeStore:
+            def __init__(self, data):
+                self._data = data
+            async def async_load(self):
+                return self._data
+            async def async_save(self, data):
+                self._data = data
+
+        class _FakeEntry:
+            data = {"precharge_min_saving": 0.25}
+            options = {}
+
+        st = EmsScheduleStorage(None, "entry_1")
+        st._store = _FakeStore({"precharge_min_saving": 0.25})
+        asyncio.run(st.async_load(_FakeEntry()))
+        self.assertEqual(st.precharge_min_saving, 0.25)
+        self.assertEqual(st.precharge_min_saving_pct, 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

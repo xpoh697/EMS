@@ -96,7 +96,8 @@
           "monthly_export_sensor": "Накопительный сенсор экспорта в сеть (опционально, по умолчанию Total Grid Export)",
           "monthly_export_safety_margin_kwh": "Страховочный зазор месячного экспорта (кВт·ч)",
           "cheap_day_precharge_enabled": "Закуп впрок в дешёвые дни (буфер для самопотребления)",
-          "precharge_min_saving": "Мин. экономия для закупа впрок (PLN/кВт·ч)",
+          "precharge_min_saving": "Мин. экономия для закупа впрок (устарело, PLN/кВт·ч)",
+          "precharge_min_saving_pct": "Мин. относительная экономия для закупа впрок (%)",
           "precharge_target_soc": "Целевой SOC при закупе впрок (%)",
           "price_stats_days": "Окно статистики цен по дням недели (дней)"
         }

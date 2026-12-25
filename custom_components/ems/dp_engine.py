@@ -48,6 +48,7 @@ class DPConfig:
     remaining_monthly_export: dict = field(default_factory=dict)
     precharge_target_usable: float = 0.0
     precharge_max_buy_cost: float = 0.0
+    precharge_min_saving_pct: float = 10.0
     prior_grid_charge_buy_price: float | None = None
     preservation_floor_usable: float = 0.0
 
@@ -237,6 +238,92 @@ def _self_consume_allowed_cap(
     return True, max_sc, 0
 
 
+def _compute_precharge_cap(
+    buy_price: float,
+    usable_energy: float,
+    usable_capacity: float,
+    cycle_cost: float,
+    scaled_slots: list[dict[str, Any]],
+    slot_idx: int,
+    config: DPConfig,
+) -> float:
+    """Compute chronological precharge cap (kWh DC) without historical post-horizon blocking.
+
+    - Legacy cost-cap mode (precharge_max_buy_cost > 0) is preserved for callers/tests
+      that explicitly pass an absolute max buy cost.
+    - Default percentage mode (precharge_max_buy_cost <= 0) checks future consumption
+      slots within the available horizon (today/tomorrow): charging is allowed for
+      deficit occurring *before* any strictly cheaper future slot has enough capacity
+      to cover it, provided the future buy price clears the relative saving threshold
+      above stored cost (buy / eta_rt + cycle_cost).
+    """
+    if config.precharge_target_usable <= 0.0:
+        return 0.0
+    headroom = max(0.0, config.precharge_target_usable - usable_energy)
+    if headroom <= 0.0:
+        return 0.0
+
+    eta_c = config.eta_charge if config.eta_charge > 0.0 else 1.0
+    eta_d = config.eta_discharge if config.eta_discharge > 0.0 else 1.0
+    eta_rt = eta_c * eta_d
+    eff_stored_cost = (buy_price / eta_rt) + cycle_cost
+    effective_buy_cost = buy_price / eta_c
+
+    # Legacy absolute cap mode (only when explicitly configured by caller/test)
+    if config.precharge_max_buy_cost > 0.0:
+        if (effective_buy_cost + cycle_cost) <= config.precharge_max_buy_cost:
+            _future_after = scaled_slots[slot_idx:]
+            if not any(s.get("buy_price", 0.0) < (buy_price - 0.01) for s in _future_after):
+                return headroom
+        return 0.0
+
+    pct = max(0.0, float(config.precharge_min_saving_pct)) / 100.0
+    if eff_stored_cost >= 0.0:
+        min_use_buy = eff_stored_cost * (1.0 + pct)
+    else:
+        min_use_buy = eff_stored_cost + abs(eff_stored_cost) * pct
+
+    # Zero-price charging is allowed without dividing by price whenever future positive demand exists.
+    if buy_price == 0.0:
+        min_use_buy = max(min_use_buy, 0.001)
+
+    sim_bat = usable_energy
+    cheaper_charge_cap = 0.0
+    qualifying_deficit_needed = 0.0
+    max_chg_power = max(0.0, float(config.battery_max_charge_power))
+
+    for f_slot in scaled_slots[slot_idx:]:
+        f_buy = float(f_slot.get("buy_price", 0.0))
+        f_pv = float(f_slot.get("pv_kwh", 0.0))
+        f_cons = (
+            float(f_slot.get("consumption_kwh", 0.0))
+            + float(f_slot.get("ev_kwh", 0.0))
+            + float(f_slot.get("planned_boiler_kwh", 0.0))
+        )
+        if f_pv > f_cons:
+            surplus = f_pv - f_cons
+            sim_bat = min(usable_capacity, sim_bat + surplus)
+        elif f_cons > f_pv:
+            net_def_dc = (f_cons - f_pv) / eta_d
+            if f_buy >= min_use_buy:
+                from_bat = min(sim_bat, net_def_dc)
+                sim_bat -= from_bat
+                rem = net_def_dc - from_bat
+                if rem > 0.0:
+                    from_cheaper = min(cheaper_charge_cap, rem)
+                    cheaper_charge_cap -= from_cheaper
+                    rem -= from_cheaper
+                if rem > 0.0:
+                    qualifying_deficit_needed += rem
+        if f_buy < (buy_price - 0.01):
+            f_net_pv = max(0.0, f_pv - f_cons)
+            slot_cap = max(0.0, max_chg_power - f_net_pv)
+            bat_room = max(0.0, usable_capacity - sim_bat - cheaper_charge_cap)
+            cheaper_charge_cap += min(slot_cap, bat_room)
+
+    return min(headroom, qualifying_deficit_needed)
+
+
 def _compute_arbitrage_gc_cap(
     max_gc: float,
     buy_price: float,
@@ -277,15 +364,15 @@ def _compute_arbitrage_gc_cap(
     eff_stored_cost = (buy_price / eta_rt) + cycle_cost
     effective_buy_cost = buy_price / config.eta_charge if config.eta_charge > 0.0 else buy_price
 
-    precharge_cap = 0.0
-    if (
-        config.precharge_target_usable > 0.0
-        and config.precharge_max_buy_cost > 0.0
-        and (effective_buy_cost + cycle_cost) <= config.precharge_max_buy_cost
-    ):
-        _future_after = scaled_slots[slot_idx:]
-        if not any(s.get("buy_price", 0.0) < (buy_price - 0.01) for s in _future_after):
-            precharge_cap = max(0.0, config.precharge_target_usable - usable_energy)
+    precharge_cap = _compute_precharge_cap(
+        buy_price=buy_price,
+        usable_energy=usable_energy,
+        usable_capacity=usable_capacity,
+        cycle_cost=cycle_cost,
+        scaled_slots=scaled_slots,
+        slot_idx=slot_idx,
+        config=config,
+    )
 
     if is_pre_solar_night:
         pre_solar_slots = []

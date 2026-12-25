@@ -99,7 +99,8 @@
           "monthly_export_sensor": "Cumulative grid export sensor override (optional, defaults to Total Grid Export)",
           "monthly_export_safety_margin_kwh": "Monthly export safety margin (kWh)",
           "cheap_day_precharge_enabled": "Enable cheap-day precharge for upcoming days (self-consumption buffer)",
-          "precharge_min_saving": "Min price saving for precharge (PLN/kWh)",
+          "precharge_min_saving": "Min price saving for precharge (deprecated, PLN/kWh)",
+          "precharge_min_saving_pct": "Min relative saving for precharge (%)",
           "precharge_target_soc": "Target SOC for cheap-day precharge (%)",
           "price_stats_days": "Price history window for weekday baseline (days)"
         }

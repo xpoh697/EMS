@@ -545,15 +545,15 @@ class _EmsStorageNumber(NumberEntity):
 
 
 class EmsPrechargeMinSavingNumber(_EmsStorageNumber):
-    """Minimum expected weekday price saving required for cheap-day precharge."""
+    """Minimum relative price saving (%) required for cheap-day precharge."""
 
-    _attr_native_min_value = 0.05
-    _attr_native_max_value = 2.0
-    _attr_native_step = 0.05
-    _attr_icon = "mdi:currency-usd"
-    _attr_native_unit_of_measurement = "PLN/kWh"
-    _storage_field = "precharge_min_saving"
-    _default_value = 0.25
+    _attr_native_min_value = 0.0
+    _attr_native_max_value = 100.0
+    _attr_native_step = 1.0
+    _attr_icon = "mdi:percent-outline"
+    _attr_native_unit_of_measurement = "%"
+    _storage_field = "precharge_min_saving_pct"
+    _default_value = 10.0
 
     def __init__(self, entry_id: str, device_name: str, storage: Any) -> None:
         super().__init__(entry_id, device_name, storage)

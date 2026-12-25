@@ -62,7 +62,7 @@ from .const import (
     CONF_MONTHLY_EXPORT_SENSOR,
     CONF_MONTHLY_EXPORT_SAFETY_MARGIN_KWH,
     CONF_CHEAP_DAY_PRECHARGE_ENABLED,
-    CONF_PRECHARGE_MIN_SAVING,
+    CONF_PRECHARGE_MIN_SAVING_PCT,
     CONF_PRECHARGE_TARGET_SOC,
     CONF_PRICE_STATS_DAYS,
     DEFAULT_BAT_MAX_CHARGE_POWER,
@@ -71,7 +71,7 @@ from .const import (
     DEFAULT_LIMIT_EXPORT_TO_MONTHLY_PV,
     DEFAULT_MONTHLY_EXPORT_SAFETY_MARGIN_KWH,
     DEFAULT_CHEAP_DAY_PRECHARGE_ENABLED,
-    DEFAULT_PRECHARGE_MIN_SAVING,
+    DEFAULT_PRECHARGE_MIN_SAVING_PCT,
     DEFAULT_PRECHARGE_TARGET_SOC,
     DEFAULT_PRICE_STATS_DAYS,
     CONF_BAT_CUR_POWER_ENTITY,
@@ -581,7 +581,7 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
         limit_export_to_monthly_pv = bool(self._user_input.get(CONF_LIMIT_EXPORT_TO_MONTHLY_PV, DEFAULT_LIMIT_EXPORT_TO_MONTHLY_PV))
         monthly_export_safety_margin = float(self._user_input.get(CONF_MONTHLY_EXPORT_SAFETY_MARGIN_KWH, DEFAULT_MONTHLY_EXPORT_SAFETY_MARGIN_KWH))
         cheap_day_precharge_enabled = bool(self._user_input.get(CONF_CHEAP_DAY_PRECHARGE_ENABLED, DEFAULT_CHEAP_DAY_PRECHARGE_ENABLED))
-        precharge_min_saving = float(self._user_input.get(CONF_PRECHARGE_MIN_SAVING, DEFAULT_PRECHARGE_MIN_SAVING))
+        precharge_min_saving_pct = float(self._user_input.get(CONF_PRECHARGE_MIN_SAVING_PCT, DEFAULT_PRECHARGE_MIN_SAVING_PCT))
         precharge_target_soc = float(self._user_input.get(CONF_PRECHARGE_TARGET_SOC, DEFAULT_PRECHARGE_TARGET_SOC))
         price_stats_days = int(self._user_input.get(CONF_PRICE_STATS_DAYS, DEFAULT_PRICE_STATS_DAYS))
         bat_soc_emergency = self._user_input.get(CONF_BAT_SOC_EMERGENCY, DEFAULT_BAT_SOC_EMERGENCY)
@@ -678,11 +678,12 @@ class EmsOptionsFlow(config_entries.OptionsFlow):
 
         # Cheap-day precharge buffer for upcoming weekdays (self-consumption)
         schema_dict[vol.Required(CONF_CHEAP_DAY_PRECHARGE_ENABLED, default=cheap_day_precharge_enabled)] = selector.BooleanSelector()
-        schema_dict[vol.Required(CONF_PRECHARGE_MIN_SAVING, default=precharge_min_saving)] = selector.NumberSelector(
+        schema_dict[vol.Required(CONF_PRECHARGE_MIN_SAVING_PCT, default=precharge_min_saving_pct)] = selector.NumberSelector(
             selector.NumberSelectorConfig(
-                min=0.05,
-                max=2.0,
-                step=0.05,
+                min=0.0,
+                max=100.0,
+                step=1.0,
+                unit_of_measurement="%",
                 mode=selector.NumberSelectorMode.BOX
             )
         )
